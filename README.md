@@ -8,18 +8,21 @@
 
 ## Status: early. Do not store data you cannot lose.
 
-The pager is implemented and tested. The WAL, B-tree, transactions and SQL
-are not written yet. A database earns trust by not losing data over years,
-not by claiming it in a README, and Thalam has not had those years.
+The pager, write-ahead log and crash recovery are implemented and tested.
+The B-tree and SQL layers are not written yet. A database earns trust by not
+losing data over years, not by claiming it in a README, and Thalam has not
+had those years.
 
 | Layer | State |
 |---|---|
-| Pager — encrypted 4 KiB pages, free list | ✅ done, 36 tests |
-| WAL + crash recovery | ⬜ next |
-| B-tree | ⬜ |
-| Transactions | ⬜ |
+| Pager — encrypted 4 KiB pages, free list | ✅ done |
+| WAL — encrypted records, torn-tail recovery | ✅ done |
+| Crash recovery + commit/rollback/checkpoint | ✅ done |
+| B-tree | ⬜ next |
 | SQL (parse → plan → execute) | ⬜ |
 | Vector index (`VECTOR(n)` + HNSW) | ⬜ addon, opt-in |
+
+**68 tests**, clippy clean under `-D warnings`.
 
 ## Why
 
@@ -52,22 +55,46 @@ transaction, one engine.
 ## Usage
 
 ```rust
-use thalam::{Key, PageType, Pager, random_salt};
+use thalam::{Db, PageType};
 
-let salt = random_salt();
-let key = Key::derive(b"a passphrase", &salt)?;
+// Encrypted from the first byte. There is no unencrypted constructor.
+let (mut db, _salt) = Db::create_with_passphrase("app.db", b"a passphrase")?;
 
-let mut db = Pager::create("app.db", &key, salt)?;
 let page = db.alloc_page()?;
 db.write_page(page, PageType::BTreeLeaf, b"hello thalam")?;
-db.sync()?;
+db.commit()?;        // durable here — the log is synced
+db.checkpoint()?;    // fold the log into the data file
 
 let (kind, data) = db.read_page(page)?;
 assert_eq!(data, b"hello thalam");
 ```
 
+Reopening replays the log automatically if the last run crashed:
+
+```rust
+let mut db = Db::open_with_passphrase("app.db", b"a passphrase")?;
+// committed work is already visible
+```
+
 Keys come from a passphrase (Argon2id, salt stored in the file header),
 from raw bytes, or from an environment variable holding 64 hex characters.
+
+## Durability
+
+The write-ahead rule, enforced by [`Db`]:
+
+1. A write goes to the log first, and stays only there.
+2. `commit` appends a commit record and syncs the log. **The transaction is
+   durable at exactly this point** — the data file has not been touched.
+3. `checkpoint` applies logged pages to the data file, syncs it, and only
+   then resets the log.
+
+Crash between 2 and 3 and the next `open` replays the log. Crash during 1 and
+nothing was promised, so nothing is replayed.
+
+The WAL is encrypted on the same terms as the data file — a plaintext log
+would leak everything the pager protects. WAL records use a separate nonce
+domain, so a page nonce and a log nonce can never collide under one key.
 
 ## Page layout
 
@@ -124,12 +151,19 @@ cargo clippy --all-targets -- -D warnings
 The tests that matter most are the ones covering silent, unrecoverable
 failures rather than loud ones:
 
-- `plaintext_never_reaches_disk` — writes a known secret, then greps the raw
-  file for it
+- `crash_at_every_offset_preserves_committed_data` — truncates the log at
+  **every byte offset** and asserts committed data survives, uncommitted data
+  never resurfaces, and the log stays appendable
+- `plaintext_never_reaches_disk` / `neither_file_contains_plaintext` — write a
+  known secret, then grep the raw bytes of both files for it
 - `nonce_never_repeats_across_writes` — reads nonces back off disk across 500
   writes and asserts uniqueness
-- `freed_page_reuse_does_not_reset_nonce` — a recycled page continues its
-  counter rather than restarting
+- `page_and_wal_nonce_spaces_are_disjoint` — the two ciphertext streams cannot
+  collide under one key
+- `freed_page_reuse_does_not_reset_nonce`, `reset_does_not_rewind_lsn` — page
+  and log counters never restart, which would reuse a nonce
+- `repeated_crash_and_recovery_is_stable` — six crash/recover cycles without
+  a checkpoint
 - `page_swap_is_detected`, `tampered_header_is_detected`
 
 ## License

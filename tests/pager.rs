@@ -382,3 +382,33 @@ fn extension_page_types_roundtrip() {
     assert_eq!(kind, PageType::Extension(77));
     assert_eq!(data, b"hnsw node");
 }
+
+/// Regression: `alloc_page` advances the header's page count without
+/// extending the file, so a page can be allocated but absent from disk.
+/// Reading one must yield nothing rather than EOF.
+#[test]
+fn allocated_but_unwritten_page_reads_empty() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let mut p = Pager::create(&path, &key(), random_salt()).unwrap();
+    let id = p.alloc_page().unwrap();
+    let (kind, data) = p.read_page(id).unwrap();
+    assert_eq!(kind, PageType::Free);
+    assert!(data.is_empty());
+}
+
+/// The same, after a reopen: the file on disk is genuinely short.
+#[test]
+fn allocated_but_unwritten_page_reads_empty_after_reopen() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let salt = random_salt();
+    let id = {
+        let mut p = Pager::create(&path, &key(), salt).unwrap();
+        let id = p.alloc_page().unwrap();
+        p.sync().unwrap();
+        id
+    };
+    let mut p = Pager::open(&path, &key()).unwrap();
+    assert!(p.read_page(id).unwrap().1.is_empty());
+}

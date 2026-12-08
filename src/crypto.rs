@@ -10,18 +10,37 @@
 //! authentication tag. So the nonce here is never random. It is derived:
 //!
 //! ```text
-//!   nonce[0..4]  = page_id        (u32, little endian)
-//!   nonce[4..12] = write_counter  (u64, little endian)
+//!   nonce[0]     = domain         (1 = page, 2 = WAL record)
+//!   nonce[1..4]  = id             (u24 le: page id, truncated)
+//!   nonce[4..12] = counter        (u64 le: write counter or WAL LSN)
 //! ```
 //!
-//! The counter is stored in each page's plaintext header and incremented on
-//! every write to that page. A given (page_id, counter) pair is therefore
-//! used exactly once for the life of the key, including across crashes,
-//! because the counter is durable alongside the data it protects.
+//! The leading **domain** byte matters. The database file and the write-ahead
+//! log are two ciphertext streams under one key, and their counters advance
+//! independently. Without separation, page 5 at counter 9 and WAL record 9 in
+//! stream 5 would collide. The domain byte makes the two spaces disjoint by
+//! construction rather than by luck.
 //!
-//! When a counter would wrap, the pager refuses the write rather than
-//! silently reusing a nonce. Re-keying is required at that point. At one
-//! write per nanosecond a single page would take ~584 years to reach it.
+//! For pages, the counter is stored in each page's plaintext header and
+//! incremented on every write to that page. A given (page_id, counter) pair
+//! is therefore used exactly once for the life of the key, including across
+//! crashes, because the counter is durable alongside the data it protects.
+//!
+//! For WAL records, the counter is the LSN, which is monotonic across the
+//! life of the log and persisted in the WAL header.
+//!
+//! ## The u24 page-id limit
+//!
+//! Page ids are truncated to 24 bits in the nonce, capping a database at
+//! 2^24 pages — 64 GiB at 4 KiB per page. This is a deliberate trade: the
+//! remaining 8 bytes go to the counter, where exhaustion would be the
+//! dangerous failure. Exceeding the page cap is a loud, checked error;
+//! exhausting a counter would be silent. [`Pager`](crate::Pager) rejects
+//! allocation past the limit.
+//!
+//! When a counter would wrap, the write is refused rather than silently
+//! reusing a nonce. Re-keying is required at that point. At one write per
+//! nanosecond a single page would take ~584 years to reach it.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -97,14 +116,52 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Deterministic nonce for a given page and write counter.
+/// Which ciphertext stream a nonce belongs to.
+///
+/// Separating these is what keeps the database file and the write-ahead log
+/// from ever deriving the same nonce under one key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Domain {
+    /// A page in the database file.
+    Page = 1,
+    /// A record in the write-ahead log.
+    Wal = 2,
+}
+
+/// Largest page id representable in a nonce (2^24 - 1).
+///
+/// See the module docs: ids are truncated to 24 bits so the counter keeps a
+/// full 8 bytes.
+pub const MAX_PAGE_ID: u32 = (1 << 24) - 1;
+
+/// Deterministic nonce for a given domain, id and counter.
 ///
 /// See the module docs for why this is derived rather than random.
-pub fn nonce_for(page_id: u32, write_counter: u64) -> [u8; NONCE_LEN] {
+///
+/// # Panics
+///
+/// Panics in debug builds if `id` exceeds [`MAX_PAGE_ID`]. Callers are
+/// expected to have rejected such ids already; reaching here with one would
+/// mean a nonce-space collision, which must never happen silently.
+pub fn nonce_for_domain(domain: Domain, id: u32, counter: u64) -> [u8; NONCE_LEN] {
+    debug_assert!(id <= MAX_PAGE_ID, "id {id} exceeds nonce space");
     let mut nonce = [0u8; NONCE_LEN];
-    nonce[0..4].copy_from_slice(&page_id.to_le_bytes());
-    nonce[4..12].copy_from_slice(&write_counter.to_le_bytes());
+    nonce[0] = domain as u8;
+    let id_bytes = id.to_le_bytes();
+    nonce[1..4].copy_from_slice(&id_bytes[0..3]);
+    nonce[4..12].copy_from_slice(&counter.to_le_bytes());
     nonce
+}
+
+/// Nonce for a database page. Shorthand for [`Domain::Page`].
+pub fn nonce_for(page_id: u32, write_counter: u64) -> [u8; NONCE_LEN] {
+    nonce_for_domain(Domain::Page, page_id, write_counter)
+}
+
+/// Nonce for a WAL record at a given stream and LSN.
+pub fn nonce_for_wal(stream: u32, lsn: u64) -> [u8; NONCE_LEN] {
+    nonce_for_domain(Domain::Wal, stream, lsn)
 }
 
 /// The cipher bound to one database key.
@@ -214,6 +271,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The failure this guards against: a page nonce and a WAL nonce
+    /// colliding under the same key.
+    #[test]
+    fn page_and_wal_nonce_spaces_are_disjoint() {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        for id in 0u32..100 {
+            for counter in 0u64..100 {
+                assert!(seen.insert(nonce_for(id, counter)));
+            }
+        }
+        for id in 0u32..100 {
+            for counter in 0u64..100 {
+                assert!(
+                    seen.insert(nonce_for_wal(id, counter)),
+                    "WAL nonce collided with page space at {id}/{counter}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn domain_byte_leads_the_nonce() {
+        assert_eq!(nonce_for(1, 1)[0], Domain::Page as u8);
+        assert_eq!(nonce_for_wal(1, 1)[0], Domain::Wal as u8);
+    }
+
+    #[test]
+    fn nonce_uses_full_counter_range() {
+        // The counter must occupy 8 bytes, so a high LSN is representable.
+        let n = nonce_for_wal(0, u64::MAX);
+        assert_eq!(&n[4..12], &u64::MAX.to_le_bytes());
+    }
+
+    #[test]
+    fn max_page_id_fits_the_nonce() {
+        let n = nonce_for(MAX_PAGE_ID, 1);
+        assert_eq!(&n[1..4], &[0xFF, 0xFF, 0xFF]);
     }
 
     #[test]

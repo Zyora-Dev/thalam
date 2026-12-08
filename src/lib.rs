@@ -6,9 +6,10 @@
 //!
 //! ## Status
 //!
-//! Early. The pager (this layer) is implemented: a single file of 4 KiB
-//! pages, every body sealed with AES-256-GCM. Above it, the WAL, B-tree,
-//! transactions and SQL are not written yet.
+//! Early. The pager and write-ahead log are implemented: a single file of
+//! 4 KiB pages with every body sealed under AES-256-GCM, and an encrypted
+//! WAL that makes a crash survivable. Above them, the B-tree, transactions
+//! and SQL are not written yet.
 //!
 //! **Do not store data you cannot lose.** Nothing here has earned that trust
 //! yet, and saying otherwise would be the most damaging thing a database
@@ -66,11 +67,15 @@
 #![warn(missing_debug_implementations)]
 
 pub mod crypto;
+pub mod db;
 pub mod error;
 pub mod page;
 pub mod pager;
+pub mod wal;
 
 pub use crypto::Key;
+pub use db::Db;
 pub use error::{Error, Result};
 pub use page::{PageType, MAX_PAYLOAD, PAGE_SIZE};
 pub use pager::{random_salt, Pager};
+pub use wal::{Record, RecordKind, Wal};

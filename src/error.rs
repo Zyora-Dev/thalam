@@ -47,6 +47,15 @@ pub enum Error {
     /// Key material was not supplied or could not be read.
     #[error("key error: {0}")]
     Key(String),
+
+    /// The database has reached the maximum page count representable in the
+    /// nonce space. Allocating further would risk nonce reuse.
+    #[error("database full: {0} pages is the maximum (64 GiB)")]
+    DatabaseFull(u32),
+
+    /// A WAL record was malformed or truncated.
+    #[error("wal: {0}")]
+    Wal(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

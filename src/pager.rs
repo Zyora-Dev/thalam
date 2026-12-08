@@ -185,7 +185,13 @@ impl Pager {
             // it carries no user data, and keeping the free list readable
             // without the key makes recovery tooling possible.
             let mut buf = [0u8; PAGE_SIZE];
-            self.file.seek(SeekFrom::Start(Self::offset_of(page_id)))?;
+            let offset = Self::offset_of(page_id);
+            if offset + PAGE_SIZE as u64 > self.file.metadata()?.len() {
+                return Err(Error::Wal(format!(
+                    "free list points at page {page_id}, which is not on disk"
+                )));
+            }
+            self.file.seek(SeekFrom::Start(offset))?;
             self.file.read_exact(&mut buf)?;
             let next = u32::from_le_bytes(buf[HEADER_SIZE..HEADER_SIZE + 4].try_into().unwrap());
             self.header.free_head = next;
@@ -193,6 +199,11 @@ impl Pager {
             return Ok(page_id);
         }
         let page_id = self.header.page_count;
+        // Page ids are truncated to 24 bits in the nonce. Past this point two
+        // distinct pages would derive the same nonce, so refuse loudly.
+        if page_id > crate::crypto::MAX_PAGE_ID {
+            return Err(Error::DatabaseFull(crate::crypto::MAX_PAGE_ID));
+        }
         self.header.page_count += 1;
         self.flush_header()?;
         Ok(page_id)
@@ -292,9 +303,23 @@ impl Pager {
         if page_id < FIRST_DATA_PAGE || page_id >= self.header.page_count {
             return Err(Error::PageOutOfRange(page_id));
         }
+        // A page can be allocated — counted in the header — without yet
+        // existing on disk, because allocation does not extend the file.
+        // Reading one is legitimate and yields nothing, rather than EOF.
+        let offset = Self::offset_of(page_id);
+        if offset + PAGE_SIZE as u64 > self.file.metadata()?.len() {
+            return Ok((PageType::Free, Vec::new()));
+        }
+
         let mut buf = [0u8; PAGE_SIZE];
-        self.file.seek(SeekFrom::Start(Self::offset_of(page_id)))?;
+        self.file.seek(SeekFrom::Start(offset))?;
         self.file.read_exact(&mut buf)?;
+
+        // An all-zero page is one the filesystem gave us for a gap in a
+        // sparse file: allocated, never written.
+        if buf[0..HEADER_SIZE].iter().all(|&b| b == 0) {
+            return Ok((PageType::Free, Vec::new()));
+        }
 
         let hdr = PageHeader::read_from(&buf[0..HEADER_SIZE], page_id)?;
         if hdr.page_id != page_id {
