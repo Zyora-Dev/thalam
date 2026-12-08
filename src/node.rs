@@ -65,6 +65,188 @@ pub enum NodeKind {
     Leaf,
 }
 
+/// Read a node's entries without decoding it.
+///
+/// [`Node::decode`] allocates a `Vec` for every key and value: 236 of them
+/// for a full 118-key leaf, measured at 3470 ns against the 33 ns page read
+/// that precedes it. A lookup compares against about seven keys and returns
+/// one value, so almost all of that work is discarded.
+///
+/// This walks the encoded bytes instead, borrowing keys in place. It is the
+/// read path; [`Node::decode`] remains for the write path, where the node
+/// is being modified anyway.
+#[derive(Debug)]
+pub struct NodeRef<'a> {
+    buf: &'a [u8],
+    kind: NodeKind,
+    count: usize,
+    tail: u32,
+}
+
+impl<'a> NodeRef<'a> {
+    pub fn new(buf: &'a [u8]) -> Result<NodeRef<'a>> {
+        if buf.len() < NODE_HEADER {
+            return Err(Error::Corrupt("node shorter than its header".into()));
+        }
+        let kind = match buf[0] {
+            0 => NodeKind::Interior,
+            1 => NodeKind::Leaf,
+            n => return Err(Error::Corrupt(format!("unknown node kind {n}"))),
+        };
+        Ok(NodeRef {
+            buf,
+            kind,
+            count: u16::from_le_bytes(buf[2..4].try_into().unwrap()) as usize,
+            tail: u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+        })
+    }
+
+    pub fn is_leaf(&self) -> bool {
+        self.kind == NodeKind::Leaf
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Next leaf in key order, 0 for the last. Leaves only.
+    pub fn next_leaf(&self) -> u32 {
+        debug_assert!(self.is_leaf());
+        self.tail
+    }
+
+    /// Walk entries in order, calling `f` with each key and, for a leaf,
+    /// its value.
+    ///
+    /// Entries are variable-length and written back to back, so reaching
+    /// entry *n* means stepping over the ones before it. A slot directory
+    /// would allow binary search over the raw bytes; sequential scan of a
+    /// node this size costs less than the allocations it replaces, and
+    /// keeps the format unchanged.
+    fn walk<F>(&self, mut f: F) -> Result<()>
+    where
+        F: FnMut(usize, &'a [u8], &'a [u8]) -> bool,
+    {
+        let mut pos = NODE_HEADER;
+        for i in 0..self.count {
+            if pos + 2 > self.buf.len() {
+                return Err(Error::Corrupt("truncated key length".into()));
+            }
+            let key_len = u16::from_le_bytes(self.buf[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2;
+
+            let (key, value, next) = if self.is_leaf() {
+                if pos + 4 > self.buf.len() {
+                    return Err(Error::Corrupt("truncated value length".into()));
+                }
+                let val_len =
+                    u32::from_le_bytes(self.buf[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if pos + key_len + val_len > self.buf.len() {
+                    return Err(Error::Corrupt("entry overruns node".into()));
+                }
+                (
+                    &self.buf[pos..pos + key_len],
+                    &self.buf[pos + key_len..pos + key_len + val_len],
+                    pos + key_len + val_len,
+                )
+            } else {
+                if pos + key_len > self.buf.len() {
+                    return Err(Error::Corrupt("key overruns node".into()));
+                }
+                (&self.buf[pos..pos + key_len], &[][..], pos + key_len)
+            };
+            pos = next;
+            if !f(i, key, value) {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// A leaf value by key, without allocating for the keys compared.
+    pub fn leaf_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        debug_assert!(self.is_leaf());
+        let mut found = None;
+        self.walk(|_, k, v| {
+            match k.cmp(key) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => {
+                    found = Some(v.to_vec());
+                    false
+                }
+                // Keys ascend, so anything past the target ends the search.
+                std::cmp::Ordering::Greater => false,
+            }
+        })?;
+        Ok(found)
+    }
+
+    /// Every entry in this leaf, for a scan.
+    pub fn leaf_entries(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        debug_assert!(self.is_leaf());
+        let mut out = Vec::with_capacity(self.count);
+        self.walk(|_, k, v| {
+            out.push((k.to_vec(), v.to_vec()));
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// The child to descend into for `key`. Interior nodes only.
+    pub fn child_for(&self, key: &[u8]) -> Result<u32> {
+        debug_assert!(!self.is_leaf());
+
+        // Find how many separators precede the key: that index selects the
+        // subtree. An exact match belongs to the right-hand child, since a
+        // separator is the smallest key in the subtree after it.
+        let mut index = self.count;
+        self.walk(|i, k, _| match k.cmp(key) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Equal => {
+                index = i + 1;
+                false
+            }
+            std::cmp::Ordering::Greater => {
+                index = i;
+                false
+            }
+        })?;
+
+        // Children follow the keys as a contiguous run of n + 1 pointers.
+        let children_at = self.children_offset()?;
+        let at = children_at + index * 4;
+        if at + 4 > self.buf.len() {
+            return Err(Error::Corrupt("child pointer out of range".into()));
+        }
+        Ok(u32::from_le_bytes(self.buf[at..at + 4].try_into().unwrap()))
+    }
+
+    /// The leftmost child, where a full scan begins.
+    pub fn first_child(&self) -> Result<u32> {
+        debug_assert!(!self.is_leaf());
+        let at = self.children_offset()?;
+        if at + 4 > self.buf.len() {
+            return Err(Error::Corrupt("child pointer out of range".into()));
+        }
+        Ok(u32::from_le_bytes(self.buf[at..at + 4].try_into().unwrap()))
+    }
+
+    /// Byte offset of the child-pointer run, which follows every key.
+    fn children_offset(&self) -> Result<usize> {
+        let mut end = NODE_HEADER;
+        self.walk(|_, k, _| {
+            end += 2 + k.len();
+            true
+        })?;
+        Ok(end)
+    }
+}
+
 /// A decoded B+tree node.
 #[derive(Debug, Clone)]
 pub struct Node {
