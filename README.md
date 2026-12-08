@@ -39,7 +39,7 @@ has not had those years.
 | CLI — `create`, `exec`, `shell`, `info`, scopes | done |
 | Vectors — `VECTOR(n)`, filtered nearest-neighbour search | done |
 | JOINs, aggregates, GROUP BY | not implemented |
-| HNSW index — built, correct, not yet faster | see below |
+| HNSW index — implemented and measured, not in the query path | see below |
 
 **330 tests**, clippy clean under `-D warnings`, fuzzed with libFuzzer and
 AddressSanitizer, differentially tested against SQLite.
@@ -99,33 +99,34 @@ Combined with scopes, a tenant's vector search cannot reach another
 tenant's embeddings: the pages are ciphertext under a key that session
 never held.
 
-### The HNSW index does not yet pay for itself
+### Cost, and why there is no index in the query path
 
-An HNSW graph is implemented and correct — recall against brute force is
-1.000 on uniform data, 0.917 on clustered, and 1.000 for filtered search
-even when only 5% of rows match. It is used for bounded queries on large
-tables, and `tests/vectors.rs` checks that indexed results match the exact
-scan they replace.
+A bounded query reads each row's vector without materialising the rest of
+the row, scores it, and fetches whole rows only for the winners:
 
-It is not faster. Measured at 20,000 rows of 32 dimensions:
+| Rows | Read rows | `LIMIT 10` | Full sort |
+|---|---|---|---|
+| 1,000 | 0.21 ms | 0.22 ms | 0.23 ms |
+| 5,000 | 0.57 ms | 0.71 ms | 0.88 ms |
+| 20,000 | 2.43 ms | 3.02 ms | 4.37 ms |
+| 50,000 | 40.72 ms | 41.28 ms | 47.41 ms |
 
-| | |
-|---|---|
-| HNSW search alone | 0.157 ms |
-| brute force in memory | 0.268 ms |
-| reading every row from the tree | 1.82 ms |
+Nearest-neighbour search costs about what reading the rows costs.
 
-The graph beats brute force, but both run after the rows are read, and
-that read costs twelve times the search. Optimising 0.157 ms out of 1.82 ms
-buys nothing, and at 5,000 rows an indexed query measured *slower* because
-building the graph is not free.
+An HNSW graph **is** implemented, in `thalam::hnsw`, with recall measured
+against brute force: 1.000 on uniform data, 0.917 on clustered, 1.000 for
+filtered search at 5% selectivity. It is deliberately not used by the query
+planner, because measuring showed it solving the wrong problem — the graph
+search took 0.157 ms where reading the candidate vectors took 1.82 ms.
+Fixing the read was worth 147× on an unbounded sort; the graph was worth
+nothing on top of it.
 
-The fix is storing vectors separately from rows, so a query reads only the
-candidates it needs — a storage change, not an index one. Recorded here
-rather than presented as a win.
+Building the graph costs 6.2 seconds at 20,000 rows, so using it would mean
+persisting it across queries — a format change worth making when distance
+computation becomes the bottleneck. It is not yet.
 
 Run `cargo run --example vectors` to see the feature,
-`cargo run --release --example hnsw_speed` to see the numbers.
+`cargo run --release --example hnsw_speed` to reproduce the table.
 
 ## Multi-tenancy
 

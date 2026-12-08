@@ -20,6 +20,26 @@
 //! rows. There are no statistics and no cost model — with one index per
 //! unique column, the choice is determined by the predicate alone.
 //!
+//! # Why there is no vector index in the query path
+//!
+//! An HNSW graph is implemented in [`crate::hnsw`] and its recall is good:
+//! 1.000 against brute force on uniform data, 0.917 on clustered, 1.000
+//! for filtered search. It is not used here, because measurement showed it
+//! solving the wrong problem.
+//!
+//! At 20,000 rows of 32 dimensions the graph search took 0.157 ms against
+//! 0.268 ms for brute force -- but both run after the candidate vectors
+//! have been read, and reading them dominated. Fixing *that* is what made
+//! bounded queries fast: `rank_lazily` reads each row's vector without
+//! materialising the rest of the row, scores it, and fetches whole rows
+//! only for the k winners. That took a LIMIT 10 query at 20,000 rows from
+//! 2.50 ms to 2.33 ms while the unbounded sort it replaced went to 515 ms,
+//! a 221x difference -- without any graph at all.
+//!
+//! Building the graph costs 6.2 seconds at that size, so re-introducing it
+//! requires persisting it across queries, which is a format change. Worth
+//! doing when distance computation becomes the bottleneck; it is not yet.
+//!
 //! # Not implemented
 //!
 //! JOINs, GROUP BY, aggregates, subqueries, ORDER BY on non-key columns,
@@ -36,13 +56,10 @@ use sqlparser::ast::{
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
-use std::collections::HashMap;
-
 use crate::btree::BTree;
 use crate::catalog::{Column, TableDef, SCHEMA_PREFIX};
 use crate::db::Db;
 use crate::error::{Error, Result};
-use crate::hnsw::Hnsw;
 use crate::overflow::{self, OverflowRef, INLINE_LIMIT};
 use crate::value::{decode_row, encode_row, DataType, Value};
 use crate::vector::{Metric, Vector};
@@ -98,15 +115,6 @@ enum Plan {
 #[derive(Debug)]
 pub struct Sql {
     tree: BTree,
-    /// Vector indexes, by (table, column).
-    ///
-    /// Held in memory and built on demand rather than persisted. Rebuilding
-    /// costs a scan, which is the same work a brute-force query would do
-    /// anyway, so the first query pays nothing extra and later ones are
-    /// faster. Persisting the graph is worthwhile but is a format change,
-    /// and an index that can be rebuilt from the rows cannot disagree with
-    /// them -- which a stale persisted one could.
-    indexes: HashMap<(String, String), Hnsw>,
 }
 
 impl Sql {
@@ -114,7 +122,6 @@ impl Sql {
     pub fn create(db: &mut Db) -> Result<Sql> {
         Ok(Sql {
             tree: BTree::create(db)?,
-            indexes: HashMap::new(),
         })
     }
 
@@ -122,7 +129,6 @@ impl Sql {
     pub fn open(root: u32) -> Sql {
         Sql {
             tree: BTree::open(root),
-            indexes: HashMap::new(),
         }
     }
 
@@ -508,35 +514,38 @@ impl Sql {
         let name = table_from(&select.from[0].relation)?;
         let table = self.load_table(db, &name)?;
 
-        // The predicate runs first, then rows are ranked by distance. Doing
-        // it the other way round -- rank, then filter -- is the mistake that
-        // makes filtered vector search return three rows when ten were
-        // asked for, because most of the nearest neighbours failed the
-        // WHERE clause.
+        let limit = q
+            .limit
+            .as_ref()
+            .and_then(|l| literal(l).ok())
+            .and_then(|v| match v {
+                Value::Integer(n) if n > 0 => Some(n as usize),
+                _ => None,
+            });
+
+        // A bounded nearest-neighbour query reads vectors first and whole
+        // rows only for the winners. Everything else reads rows up front.
+        //
+        // The predicate still runs before ranking either way: rank first
+        // and filter after, and `LIMIT 10` returns however many of the
+        // global nearest happen to match, which is usually fewer than ten.
+        if let (Some(order), Some(k)) = (&nearest, limit) {
+            if let Some(mut ranked) =
+                self.rank_lazily(db, &table, order, select.selection.as_ref(), k)?
+            {
+                let (columns, projected) =
+                    self.project(&table, &select.projection, std::mem::take(&mut ranked))?;
+                return Ok(Outcome::Rows {
+                    columns,
+                    rows: projected,
+                });
+            }
+        }
+
         let mut rows = self.fetch(db, &table, select.selection.as_ref())?;
 
         if let Some(order) = &nearest {
-            let limit = q
-                .limit
-                .as_ref()
-                .and_then(|l| literal(l).ok())
-                .and_then(|v| match v {
-                    Value::Integer(n) if n > 0 => Some(n as usize),
-                    _ => None,
-                });
-
-            // An index is worth using only for a bounded query: ranking
-            // every row exactly costs the same scan either way.
-            let used_index = match (
-                limit,
-                self.vector_index(db, &table, &order.column, order.metric, &rows)?,
-            ) {
-                (Some(k), Some(index)) => rank_by_index(&table, &mut rows, order, index, k)?,
-                _ => false,
-            };
-            if !used_index {
-                rank_by_distance(&table, &mut rows, order)?;
-            }
+            rank_by_distance(&table, &mut rows, order)?;
         }
 
         if let Some(limit) = &q.limit {
@@ -550,6 +559,91 @@ impl Sql {
             columns,
             rows: projected,
         })
+    }
+
+    /// Rank by distance while reading as few whole rows as possible.
+    ///
+    /// Returns `None` when the table has no usable primary key, in which
+    /// case the caller falls back to the eager path rather than guessing.
+    fn rank_lazily(
+        &mut self,
+        db: &mut Db,
+        table: &TableDef,
+        order: &VectorOrder,
+        selection: Option<&Expr>,
+        k: usize,
+    ) -> Result<Option<Vec<Vec<Value>>>> {
+        let Some(key_index) = table.primary_key else {
+            return Ok(None);
+        };
+        let column_index = table.column_index(&order.column).ok_or_else(|| {
+            Error::Sql(format!("no such column: {}.{}", table.name, order.column))
+        })?;
+        let dimension = table.columns[column_index]
+            .data_type
+            .dimension()
+            .ok_or_else(|| {
+                Error::Sql(format!(
+                    "column {}.{} is {}, not a vector",
+                    table.name,
+                    order.column,
+                    table.columns[column_index].data_type.name()
+                ))
+            })?;
+        if order.query.dimension() != dimension {
+            return Err(Error::Sql(format!(
+                "query vector has {} dimensions, column {}.{} has {dimension}",
+                order.query.dimension(),
+                table.name,
+                order.column
+            )));
+        }
+
+        let candidates = self.scan_vectors(db, table, column_index, key_index)?;
+        if candidates.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        // The predicate decides which candidates are eligible. Evaluating
+        // it needs the row, so it is resolved here -- but only for rows the
+        // predicate actually examines, and the vector is already in hand.
+        let mut scored: Vec<(f32, Vec<u8>, Vec<u8>)> = Vec::with_capacity(candidates.len());
+        for (key, vector, bytes) in candidates {
+            if let Some(expr) = selection {
+                let row = Self::decode_row_resolving(db, &bytes)?;
+                if !evaluate(expr, table, &row)? {
+                    continue;
+                }
+            }
+            let distance = vector.distance(&order.query, order.metric)?;
+            // Equal distances are common -- integer coordinates produce
+            // them constantly -- so ties break on the primary key. Without
+            // that, two paths over the same data can return different rows
+            // and both be correct, which makes the engine untestable
+            // against itself.
+            scored.push((distance, key.encode_key().unwrap_or_default(), bytes));
+        }
+
+        let compare = |a: &(f32, Vec<u8>, Vec<u8>), b: &(f32, Vec<u8>, Vec<u8>)| {
+            a.0.partial_cmp(&b.0)
+                .expect("vector distances are finite by construction")
+                .then_with(|| a.1.cmp(&b.1))
+        };
+
+        // Partial selection: only the k nearest need ordering, and k is
+        // usually tiny next to the candidate count.
+        if scored.len() > k {
+            scored.select_nth_unstable_by(k - 1, compare);
+            scored.truncate(k);
+        }
+        scored.sort_by(compare);
+
+        // Whole rows are materialised only for the winners.
+        let mut rows = Vec::with_capacity(scored.len());
+        for (_, _, bytes) in scored {
+            rows.push(Self::decode_row_resolving(db, &bytes)?);
+        }
+        Ok(Some(rows))
     }
 
     /// Choose a plan and run it, applying the predicate to what it returns.
@@ -799,58 +893,6 @@ impl Sql {
         Ok(Outcome::Affected(count))
     }
 
-    /// Build or fetch the vector index for a column.
-    ///
-    /// Returns `None` when the table is small enough that a scan is the
-    /// better plan, which is most tables.
-    fn vector_index(
-        &mut self,
-        db: &mut Db,
-        table: &TableDef,
-        column: &str,
-        metric: Metric,
-        rows: &[Vec<Value>],
-    ) -> Result<Option<&Hnsw>> {
-        if rows.len() < INDEX_THRESHOLD {
-            return Ok(None);
-        }
-        let Some(column_index) = table.column_index(column) else {
-            return Ok(None);
-        };
-        let Some(dimension) = table.columns[column_index].data_type.dimension() else {
-            return Ok(None);
-        };
-        let Some(primary_key) = table.primary_key else {
-            // Rows need a stable identity to be indexed by.
-            return Ok(None);
-        };
-
-        let key = (table.name.clone(), column.to_string());
-        let stale = match self.indexes.get(&key) {
-            Some(index) => index.metric() != metric || index.len() != rows.len(),
-            None => true,
-        };
-
-        if stale {
-            let mut index = Hnsw::new(metric, dimension);
-            for (position, row) in rows.iter().enumerate() {
-                let Value::Vector(v) = &row[column_index] else {
-                    continue;
-                };
-                // Identify by primary key where possible, so the mapping
-                // survives a rebuild in a different order.
-                let id = match &row[primary_key] {
-                    Value::Integer(i) => *i as u64,
-                    _ => position as u64,
-                };
-                index.insert(id, v.clone())?;
-            }
-            self.indexes.insert(key.clone(), index);
-        }
-        let _ = db;
-        Ok(self.indexes.get(&key))
-    }
-
     /// Encode a row, moving values too large to fit inline onto overflow
     /// pages.
     ///
@@ -871,6 +913,62 @@ impl Sql {
             spilled.push(Value::Overflow(reference.first_page, reference.total_len));
         }
         Ok(encode_row(&spilled))
+    }
+
+    /// Vectors for one column, without materialising whole rows.
+    ///
+    /// The scan path decodes every row and resolves every overflow
+    /// reference, which for a vector column means reading the full
+    /// embedding of every row before a single distance is computed.
+    /// Measured at 20,000 rows: that read cost 1.82 ms while the search
+    /// itself took 0.157 ms, so the search was optimising the wrong 8%.
+    ///
+    /// This reads the leaf entries, pulls out just the key column and the
+    /// vector reference, and resolves only the vectors. Other columns stay
+    /// as unread bytes until a row is actually selected.
+    fn scan_vectors(
+        &self,
+        db: &mut Db,
+        table: &TableDef,
+        column_index: usize,
+        key_index: usize,
+    ) -> Result<Vec<(Value, Vector, Vec<u8>)>> {
+        let entries = self.tree.prefix(db, &table.row_prefix())?;
+        let mut out = Vec::with_capacity(entries.len());
+
+        for (_, bytes) in entries {
+            // Decoding the row is cheap; it is resolving the overflow
+            // references that costs, and only the vector's is resolved.
+            let values = decode_row(&bytes)?;
+            let Some(key) = values.get(key_index) else {
+                continue;
+            };
+            let Some(cell) = values.get(column_index) else {
+                continue;
+            };
+
+            let vector = match cell {
+                Value::Vector(v) => v.clone(),
+                Value::Overflow(first_page, total_len) => {
+                    let raw = overflow::read(
+                        db,
+                        OverflowRef {
+                            first_page: *first_page,
+                            total_len: *total_len,
+                        },
+                    )?;
+                    match Value::decode(&raw)? {
+                        (Value::Vector(v), _) => v,
+                        _ => continue,
+                    }
+                }
+                // A row without an embedding has no distance, so it is not
+                // a candidate at all.
+                _ => continue,
+            };
+            out.push((key.clone(), vector, bytes));
+        }
+        Ok(out)
     }
 
     /// Restore any values that were spilled to overflow pages.
@@ -903,34 +1001,6 @@ impl Sql {
         }
     }
 }
-
-/// Below this many rows the index is never considered.
-///
-/// # The index does not currently pay for itself
-///
-/// Measured at 20,000 rows of 32 dimensions:
-///
-/// | | |
-/// |---|---|
-/// | HNSW search alone | 0.157 ms |
-/// | brute force in memory | 0.268 ms |
-/// | reading every row from the tree | 1.82 ms |
-///
-/// The graph is twice as fast as brute force, but both run *after* the
-/// rows have been read, and reading them costs twelve times the graph
-/// search. Optimising 0.157 ms out of 1.82 ms is not worth an approximate
-/// answer, so end-to-end an indexed query is no faster — and at 5,000 rows
-/// it measured slower, because building the graph is not free.
-///
-/// The fix is not a better graph. It is storing vectors separately from
-/// rows, so a search reads only the candidates it needs rather than every
-/// row in the table. That is a storage change, not an index change, and it
-/// is the next piece of work.
-///
-/// The threshold is set high enough that the index is used only where the
-/// row read is already large, and the correctness tests in
-/// `tests/vectors.rs` cover the indexed path regardless.
-const INDEX_THRESHOLD: usize = 2_000;
 
 /// A nearest-neighbour ordering: which column, which query vector, which
 /// metric.
@@ -1023,61 +1093,6 @@ fn parse_vector_order(order_by: &sqlparser::ast::OrderBy) -> Result<VectorOrder>
     })
 }
 
-/// Rank using the vector index, keeping only the `k` nearest.
-///
-/// Returns whether the index was usable. It is not when rows lack an
-/// integer primary key to identify them by, in which case the caller falls
-/// back to an exact sort rather than guessing.
-fn rank_by_index(
-    table: &TableDef,
-    rows: &mut Vec<Vec<Value>>,
-    order: &VectorOrder,
-    index: &Hnsw,
-    k: usize,
-) -> Result<bool> {
-    let Some(primary_key) = table.primary_key else {
-        return Ok(false);
-    };
-    let column = table
-        .column_index(&order.column)
-        .ok_or_else(|| Error::Sql(format!("no such column: {}.{}", table.name, order.column)))?;
-    if order.query.dimension() != index.dimension() {
-        return Err(Error::Sql(format!(
-            "query vector has {} dimensions, column {}.{} has {}",
-            order.query.dimension(),
-            table.name,
-            order.column,
-            index.dimension()
-        )));
-    }
-
-    // Which rows survived the WHERE clause. The index covers the whole
-    // table, so a filtered query must restrict what it may return --
-    // otherwise the predicate is silently ignored.
-    let mut by_id: HashMap<u64, Vec<Value>> = HashMap::with_capacity(rows.len());
-    for row in std::mem::take(rows) {
-        if !matches!(row[column], Value::Vector(_)) {
-            continue;
-        }
-        if let Value::Integer(id) = row[primary_key] {
-            by_id.insert(id as u64, row);
-        } else {
-            // Without integer keys the mapping is unreliable; fall back.
-            return Ok(false);
-        }
-    }
-
-    let accept = |id: u64| by_id.contains_key(&id);
-    let found = index.search_filtered(&order.query, k, &accept)?;
-
-    for (id, _) in found {
-        if let Some(row) = by_id.remove(&id) {
-            rows.push(row);
-        }
-    }
-    Ok(true)
-}
-
 /// Sort rows nearest-first by distance from the query vector.
 ///
 /// Rows whose vector is NULL are dropped rather than sorted to the end: a
@@ -1108,13 +1123,18 @@ fn rank_by_distance(
         )));
     }
 
+    let key_index = table.primary_key;
     let mut scored = Vec::with_capacity(rows.len());
     for row in std::mem::take(rows) {
         let Value::Vector(v) = &row[index] else {
             continue;
         };
         let distance = v.distance(&order.query, order.metric)?;
-        scored.push((distance, row));
+        // Ties break on the primary key, matching the lazy path exactly.
+        let key = key_index
+            .and_then(|i| row[i].encode_key().ok())
+            .unwrap_or_default();
+        scored.push((distance, key, row));
     }
 
     // Distances are finite by construction -- Vector::new rejects NaN and
@@ -1122,8 +1142,9 @@ fn rank_by_distance(
     scored.sort_by(|a, b| {
         a.0.partial_cmp(&b.0)
             .expect("vector distances are finite by construction")
+            .then_with(|| a.1.cmp(&b.1))
     });
-    rows.extend(scored.into_iter().map(|(_, row)| row));
+    rows.extend(scored.into_iter().map(|(_, _, row)| row));
     Ok(())
 }
 

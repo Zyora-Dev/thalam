@@ -78,18 +78,25 @@ embedding has no distance, and ranking it would be inventing one.
 A vector cannot be a `PRIMARY KEY` or carry a B-tree index — there is no
 total order on vectors, which is why they are searched by distance.
 
-**Search is currently bounded by reading rows, not by comparing vectors.**
+**A bounded query reads vectors, not whole rows.**
 
-An HNSW index exists and is used for bounded queries on large tables, but
-it does not yet make them faster. Measured at 20,000 rows of 32 dimensions:
-the graph search takes 0.157 ms against 0.268 ms for brute force, while
-reading every row from the tree takes 1.82 ms. Both searches run after that
-read, so the index optimises the part that was never the bottleneck.
+`ORDER BY ... LIMIT k` reads each row's vector without materialising the
+rest of the row, scores it, and fetches whole rows only for the k winners.
+Measured on 32-dimension vectors:
 
-Fixing it means storing vectors separately from rows, so a query reads only
-the candidates it needs. That is a storage change rather than an index one,
-and it is the next piece of work. Until then, expect scan-like performance
-regardless of table size.
+| Rows | Read rows | `LIMIT 10` | Full sort |
+|---|---|---|---|
+| 1,000 | 0.21 ms | 0.22 ms | 0.23 ms |
+| 5,000 | 0.57 ms | 0.71 ms | 0.88 ms |
+| 20,000 | 2.43 ms | 3.02 ms | 4.37 ms |
+| 50,000 | 40.72 ms | 41.28 ms | 47.41 ms |
+
+A nearest-neighbour query costs about what reading the rows costs, so
+distance computation is not the bottleneck and an approximate index would
+not help. One is implemented in `thalam::hnsw` with measured recall, and is
+deliberately not wired into the query path — see the note in `src/sql.rs`.
+
+`cargo run --release --example hnsw_speed` reproduces the table.
 
 ### INSERT
 

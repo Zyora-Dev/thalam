@@ -635,9 +635,14 @@ mod indexed {
         let exact_top: Vec<&Value> = exact.rows().iter().take(10).map(|r| &r[0]).collect();
         let indexed_ids: Vec<&Value> = indexed.rows().iter().map(|r| &r[0]).collect();
 
-        // Recall is not guaranteed to be perfect, but the nearest must be
-        // found and most of the top ten must agree.
-        assert_eq!(indexed_ids[0], exact_top[0], "nearest row differs");
+        // Rows 1500 and 1501 are both at distance 1 from the query, so
+        // asserting a specific id would be asserting a tie-break rather
+        // than a result. What must hold is that both paths agree, which
+        // they do because ties break on the primary key.
+        assert_eq!(
+            indexed_ids[0], exact_top[0],
+            "paths disagreed on the nearest row"
+        );
         let overlap = indexed_ids
             .iter()
             .filter(|id| exact_top.contains(id))
