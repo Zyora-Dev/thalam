@@ -15,15 +15,22 @@
 //!        8     8  write_counter    u64 le  -- nonce input
 //!       16    12  nonce            derived, stored for verification
 //!       28     4  body_len         u32 le  -- plaintext length
-//!       32     4  header_crc       u32 le  -- CRC32 of bytes 0..32
-//!       36    12  reserved         zero
+//!       32     8  scope_id         which scope's key seals this page
+//!       40     4  header_crc       u32 le  -- CRC32 of bytes 0..40
+//!       44     4  reserved         zero
 //!       48  4048  sealed body      ciphertext || 16-byte GCM tag
 //! ```
+//!
+//! The `scope_id` is a salted hash of the scope's name, never key material.
+//! It tells the pager which key a page expects. A reader who lacks that key
+//! learns only that the page belongs to *some* scope, not which one — the
+//! names themselves are nowhere in the file.
 //!
 //! The usable payload is 4048 - 16 = 4032 bytes.
 
 use crate::crypto::{NONCE_LEN, TAG_LEN};
 use crate::error::{Error, Result};
+use crate::scope::SCOPE_ID_LEN;
 
 /// Page size in bytes. Fixed at 4 KiB: it matches the OS page size and the
 /// common filesystem block size, which keeps a page write to a single I/O.
@@ -92,6 +99,8 @@ pub struct PageHeader {
     pub write_counter: u64,
     pub nonce: [u8; NONCE_LEN],
     pub body_len: u32,
+    /// Which scope's key seals this page's body.
+    pub scope_id: [u8; SCOPE_ID_LEN],
 }
 
 impl PageHeader {
@@ -105,9 +114,10 @@ impl PageHeader {
         out[8..16].copy_from_slice(&self.write_counter.to_le_bytes());
         out[16..28].copy_from_slice(&self.nonce);
         out[28..32].copy_from_slice(&self.body_len.to_le_bytes());
-        let crc = crc32fast::hash(&out[0..32]);
-        out[32..36].copy_from_slice(&crc.to_le_bytes());
-        out[36..48].fill(0);
+        out[32..40].copy_from_slice(&self.scope_id);
+        let crc = crc32fast::hash(&out[0..40]);
+        out[40..44].copy_from_slice(&crc.to_le_bytes());
+        out[44..48].fill(0);
     }
 
     /// Parse a header, verifying its CRC.
@@ -117,18 +127,21 @@ impl PageHeader {
     /// by GCM, which this cannot substitute for.
     pub fn read_from(buf: &[u8], expect_page_id: u32) -> Result<PageHeader> {
         debug_assert!(buf.len() >= HEADER_SIZE);
-        let stored_crc = u32::from_le_bytes(buf[32..36].try_into().unwrap());
-        if crc32fast::hash(&buf[0..32]) != stored_crc {
+        let stored_crc = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+        if crc32fast::hash(&buf[0..40]) != stored_crc {
             return Err(Error::Checksum(expect_page_id));
         }
         let mut nonce = [0u8; NONCE_LEN];
         nonce.copy_from_slice(&buf[16..28]);
+        let mut scope_id = [0u8; SCOPE_ID_LEN];
+        scope_id.copy_from_slice(&buf[32..40]);
         Ok(PageHeader {
             page_id: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
             page_type: PageType::from_byte(buf[4]),
             write_counter: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
             nonce,
             body_len: u32::from_le_bytes(buf[28..32].try_into().unwrap()),
+            scope_id,
         })
     }
 }
@@ -144,6 +157,7 @@ mod tests {
             write_counter: 7,
             nonce: crate::crypto::nonce_for(42, 7),
             body_len: 128,
+            scope_id: [3u8; SCOPE_ID_LEN],
         }
     }
 

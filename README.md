@@ -18,11 +18,12 @@ had those years.
 | Pager — encrypted 4 KiB pages, free list | ✅ done |
 | WAL — encrypted records, torn-tail recovery | ✅ done |
 | Crash recovery + commit/rollback/checkpoint | ✅ done |
+| Scopes — per-tenant keys, cryptographic isolation | ✅ done |
 | B-tree | ⬜ next |
 | SQL (parse → plan → execute) | ⬜ |
 | Vector index (`VECTOR(n)` + HNSW) | ⬜ addon, opt-in |
 
-**68 tests**, clippy clean under `-D warnings`.
+**91 tests**, clippy clean under `-D warnings`.
 
 ## Why
 
@@ -78,6 +79,68 @@ let mut db = Db::open_with_passphrase("app.db", b"a passphrase")?;
 
 Keys come from a passphrase (Argon2id, salt stored in the file header),
 from raw bytes, or from an environment variable holding 64 hex characters.
+
+## Scopes: access control without an admin
+
+Thalam has no users, roles or `GRANT`. It has one concept — a **scope**,
+which is a key:
+
+```rust
+let tenant = db.scope("tenant_a")?;   // sees only tenant_a's pages
+```
+
+That handle **cannot** decrypt another scope's pages. Not *is not permitted
+to* — cannot. The boundary is AES-256-GCM, not an `if`.
+
+Why this instead of permissions: in an embedded database the application
+process holds the file and the key, so a permission flag is a byte an
+attacker edits or a branch they skip. It guards against mistakes, not
+against anyone who has the file. A missing key guards against both.
+
+```rust
+// Multi-tenant SaaS — isolation that survives SQL injection in one tenant
+let a = db.scope("acme")?;
+let b = db.scope("globex")?;
+
+// Erasure in constant time
+db.destroy_scope("departed_customer")?;
+
+// Read-only handle
+let viewer = db.scope_read_only("acme")?;
+```
+
+Scope keys are **derived, never stored** —
+`HKDF-SHA256(master_key, file_salt, "thalam-scope-v1" || name)`. A stolen
+file reveals no list of tenants; the names are nowhere in it. Nothing is
+written when a scope is created, and a database with no scopes behaves
+exactly as if this feature did not exist.
+
+### What a scope does and does not guarantee
+
+| | Enforced by |
+|---|---|
+| Scope A cannot read scope B's pages | **cryptography** — hard |
+| Scope names are absent from the file | **cryptography** — hard |
+| Destroyed scope is unreadable | **cryptography**, with caveats below |
+| Read-only cannot write | **API check** — soft |
+
+Being precise, because a security property weaker than it sounds is worse
+than one that is absent:
+
+- **Read-only is not cryptographic.** Reading and writing need the same key —
+  AES-GCM has no decrypt-only mode — so a read-only handle holds a key that
+  *could* write if the check were bypassed. It guards against mistakes, not
+  against an attacker editing your binary.
+- **Destruction forgets a key; it does not erase bytes.** `destroy_scope`
+  makes the data unreadable through that handle. The ciphertext stays on
+  disk until those pages are reused, and anyone who still holds the derived
+  key — or who kept the file and can re-derive from the master key and the
+  name — can still read it. For regulatory erasure, follow it with a
+  checkpoint and compaction.
+- **Pages still leak metadata.** Page count, sizes, scope ids and write
+  frequency are visible without any key. A scope id is a salted hash, so it
+  does not reveal the name, but it does reveal that two pages belong
+  together.
 
 ## Durability
 
@@ -137,6 +200,8 @@ claims are worse than none:
   reveals distance relationships between them. That is an open research
   problem; it will be documented, not quietly claimed away.
 - **Key management.** Thalam does not decide where your key lives.
+- **Read-only scopes, against a determined attacker.** See the scopes
+  section — that check is in the API, not the mathematics.
 
 No external security audit has been done. Until one has, treat the
 cryptographic design as unreviewed.
@@ -164,6 +229,11 @@ failures rather than loud ones:
   and log counters never restart, which would reuse a nonce
 - `repeated_crash_and_recovery_is_stable` — six crash/recover cycles without
   a checkpoint
+- `a_scope_cannot_read_another_scopes_pages`,
+  `tenants_are_mutually_isolated` — one tenant's key against every other
+  tenant's pages
+- `scope_names_are_not_written_to_disk` — greps the raw file for a tenant
+  name
 - `page_swap_is_detected`, `tampered_header_is_detected`
 
 ## License

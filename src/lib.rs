@@ -71,6 +71,7 @@ pub mod db;
 pub mod error;
 pub mod page;
 pub mod pager;
+pub mod scope;
 pub mod wal;
 
 pub use crypto::Key;
@@ -78,4 +79,5 @@ pub use db::Db;
 pub use error::{Error, Result};
 pub use page::{PageType, MAX_PAYLOAD, PAGE_SIZE};
 pub use pager::{random_salt, Pager};
+pub use scope::{Capability, Scope};
 pub use wal::{Record, RecordKind, Wal};

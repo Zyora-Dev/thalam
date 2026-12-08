@@ -96,6 +96,14 @@ impl Key {
     fn raw(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// Raw key material, for key derivation within the crate.
+    ///
+    /// Not public API: exposing key bytes invites them into logs and error
+    /// messages, which is how keys leak.
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 impl std::fmt::Debug for Key {

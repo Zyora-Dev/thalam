@@ -56,6 +56,20 @@ pub enum Error {
     /// A WAL record was malformed or truncated.
     #[error("wal: {0}")]
     Wal(String),
+
+    /// The page belongs to a scope whose key this handle does not hold.
+    ///
+    /// Not a denied permission: the bytes cannot be decrypted at all.
+    #[error("page belongs to a locked scope ({})", hex8(.0))]
+    ScopeLocked([u8; 8]),
+
+    /// A write was attempted with a read-only scope key.
+    #[error("scope {0} is read-only")]
+    ReadOnlyScope(String),
+}
+
+fn hex8(id: &[u8; 8]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

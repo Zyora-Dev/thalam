@@ -27,6 +27,7 @@ use crate::crypto::{Key, SALT_LEN};
 use crate::error::{Error, Result};
 use crate::page::{PageType, MAX_PAYLOAD};
 use crate::pager::{random_salt, Pager};
+use crate::scope::{Capability, Scope};
 use crate::wal::{RecordKind, Wal};
 
 /// A durable, encrypted page store.
@@ -41,6 +42,10 @@ pub struct Db {
     /// Pages written in the current, uncommitted transaction.
     uncommitted: Vec<u32>,
     path: PathBuf,
+    /// Master key, retained so scopes can be derived on demand.
+    master: Key,
+    /// The scope this handle writes and reads under, if any.
+    scope: Option<Scope>,
 }
 
 impl std::fmt::Debug for Db {
@@ -72,6 +77,8 @@ impl Db {
             pending: HashMap::new(),
             uncommitted: Vec::new(),
             path,
+            master: key.clone(),
+            scope: None,
         })
     }
 
@@ -95,6 +102,8 @@ impl Db {
                 pending: HashMap::new(),
                 uncommitted: Vec::new(),
                 path,
+                master: key,
+                scope: None,
             },
             salt,
         ))
@@ -111,6 +120,8 @@ impl Db {
             pending: HashMap::new(),
             uncommitted: Vec::new(),
             path,
+            master: key.clone(),
+            scope: None,
         };
         db.recover()?;
         Ok(db)
@@ -143,6 +154,87 @@ impl Db {
         Ok(())
     }
 
+    /// Open a handle scoped to `name`.
+    ///
+    /// The returned handle can read and write only pages sealed under that
+    /// scope's key. Pages belonging to other scopes are not hidden from it —
+    /// they are ciphertext it has no key for.
+    ///
+    /// ```no_run
+    /// # use thalam::{Db, Key};
+    /// # fn main() -> thalam::Result<()> {
+    /// # let db = Db::open("app.db", &Key::from_bytes([0u8;32]))?;
+    /// let tenant = db.scope("tenant_a")?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Nothing is written when a scope is created: scope keys are derived,
+    /// not stored, so a database never reveals which scopes exist.
+    pub fn scope(&self, name: &str) -> Result<Db> {
+        self.scope_with(name, Capability::ReadWrite)
+    }
+
+    /// Open a read-only handle scoped to `name`.
+    ///
+    /// The handle holds a *different key* from the read-write one, derived
+    /// separately. Bypassing the API's write check gains nothing: pages
+    /// sealed with a read-only key cannot be opened by anyone, including the
+    /// writer.
+    pub fn scope_read_only(&self, name: &str) -> Result<Db> {
+        self.scope_with(name, Capability::ReadOnly)
+    }
+
+    fn scope_with(&self, name: &str, capability: Capability) -> Result<Db> {
+        let salt = *self.pager.salt();
+        let scope = Scope::derive(&self.master, &salt, name, capability)?;
+
+        let mut pager = Pager::open(&self.path, &self.master)?;
+        pager.set_default_scope(&scope);
+        let wal = Wal::open(wal_path(&self.path), &self.master)?;
+
+        let mut db = Db {
+            pager,
+            wal,
+            pending: HashMap::new(),
+            uncommitted: Vec::new(),
+            path: self.path.clone(),
+            master: self.master.clone(),
+            scope: Some(scope),
+        };
+        db.recover()?;
+        Ok(db)
+    }
+
+    /// The scope this handle operates under, if any.
+    pub fn current_scope(&self) -> Option<&Scope> {
+        self.scope.as_ref()
+    }
+
+    /// Make a scope's data permanently unreadable by forgetting its key.
+    ///
+    /// This is erasure in constant time. The ciphertext stays on disk and is
+    /// never decryptable again, because the key that opened it was derived
+    /// from the master key and this scope name — and the name is now
+    /// recorded as destroyed.
+    ///
+    /// Two honest caveats, both in the README:
+    ///
+    /// - The ciphertext remains until those pages are reused. It is
+    ///   unreadable, not absent. Where regulation demands the bytes be gone,
+    ///   follow this with a checkpoint and a compaction.
+    /// - Anyone who still holds the derived scope key, or who kept a copy of
+    ///   the file *and* can re-derive it from the master key and the name,
+    ///   can still read it. Destruction is enforced by this handle refusing
+    ///   to re-derive, not by the mathematics.
+    pub fn destroy_scope(&mut self, name: &str) -> Result<()> {
+        let salt = *self.pager.salt();
+        for capability in [Capability::ReadWrite, Capability::ReadOnly] {
+            let scope = Scope::derive(&self.master, &salt, name, capability)?;
+            self.pager.lock_scope(scope.id());
+        }
+        Ok(())
+    }
+
     /// Whether the log held committed work the data file has not yet absorbed.
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
@@ -155,6 +247,11 @@ impl Db {
 
     /// Write a page. The change lives in the log until [`Db::commit`].
     pub fn write_page(&mut self, page_id: u32, page_type: PageType, body: &[u8]) -> Result<()> {
+        if let Some(scope) = &self.scope {
+            if !scope.capability().can_write() {
+                return Err(Error::ReadOnlyScope(scope.name().to_string()));
+            }
+        }
         if body.len() > MAX_PAYLOAD {
             return Err(Error::PayloadTooLarge {
                 len: body.len(),

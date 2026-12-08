@@ -19,9 +19,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use std::collections::HashMap;
+
 use crate::crypto::{nonce_for, Key, PageCipher, SALT_LEN};
 use crate::error::{Error, Result};
 use crate::page::{PageHeader, PageType, HEADER_SIZE, MAX_PAYLOAD, PAGE_SIZE, SEALED_SIZE};
+use crate::scope::{root_scope_id, Capability, Scope, SCOPE_ID_LEN};
 
 /// Identifies a Thalam file. "THALAM01" in ASCII.
 pub const MAGIC: [u8; 8] = *b"THALAM01";
@@ -92,10 +95,25 @@ impl FileHeader {
 }
 
 /// Reads and writes encrypted pages in a single file.
+///
+/// Holds one cipher per scope the caller has unlocked. A page sealed under a
+/// scope whose key is absent cannot be opened — that absence *is* the access
+/// control.
 pub struct Pager {
     file: File,
+    /// Cipher for the scope a plain `write_page` seals under.
     cipher: PageCipher,
+    /// Scope id stamped into headers written by `write_page`.
+    default_scope: [u8; SCOPE_ID_LEN],
+    /// Ciphers for every unlocked scope, by scope id.
+    keyring: HashMap<[u8; SCOPE_ID_LEN], ScopeEntry>,
     header: FileHeader,
+}
+
+/// An unlocked scope: its cipher and what its holder may do.
+struct ScopeEntry {
+    cipher: PageCipher,
+    capability: Capability,
 }
 
 impl std::fmt::Debug for Pager {
@@ -106,6 +124,7 @@ impl std::fmt::Debug for Pager {
             .field("page_size", &self.header.page_size)
             .field("page_count", &self.header.page_count)
             .field("free_head", &self.header.free_head)
+            .field("unlocked_scopes", &self.keyring.len())
             .finish_non_exhaustive()
     }
 }
@@ -127,9 +146,12 @@ impl Pager {
             page_count: FIRST_DATA_PAGE,
         };
 
+        let default_scope = root_scope_id(&salt);
         let mut pager = Pager {
             file,
             cipher: PageCipher::new(key),
+            default_scope,
+            keyring: HashMap::new(),
             header,
         };
         pager.flush_header()?;
@@ -148,9 +170,12 @@ impl Pager {
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut buf)?;
         let header = FileHeader::read_from(&buf)?;
+        let default_scope = root_scope_id(&header.salt);
         Ok(Pager {
             file,
             cipher: PageCipher::new(key),
+            default_scope,
+            keyring: HashMap::new(),
             header,
         })
     }
@@ -158,6 +183,56 @@ impl Pager {
     /// The KDF salt for this file, needed to re-derive a passphrase key.
     pub fn salt(&self) -> &[u8; SALT_LEN] {
         &self.header.salt
+    }
+
+    /// Add a scope's key to the keyring, allowing its pages to be opened.
+    pub fn unlock_scope(&mut self, scope: &Scope) {
+        self.keyring.insert(
+            *scope.id(),
+            ScopeEntry {
+                cipher: PageCipher::new(scope.key()),
+                capability: scope.capability(),
+            },
+        );
+    }
+
+    /// Drop a scope's key from memory.
+    ///
+    /// Its pages become unreadable through this handle immediately. The data
+    /// is untouched; only the ability to decrypt it is gone.
+    pub fn lock_scope(&mut self, scope_id: &[u8; SCOPE_ID_LEN]) {
+        self.keyring.remove(scope_id);
+    }
+
+    /// Whether a scope's key is currently held.
+    pub fn has_scope(&self, scope_id: &[u8; SCOPE_ID_LEN]) -> bool {
+        self.keyring.contains_key(scope_id)
+    }
+
+    /// Write subsequent pages under this scope.
+    pub fn set_default_scope(&mut self, scope: &Scope) {
+        self.unlock_scope(scope);
+        self.default_scope = *scope.id();
+    }
+
+    /// The scope `write_page` currently seals under.
+    pub fn default_scope(&self) -> &[u8; SCOPE_ID_LEN] {
+        &self.default_scope
+    }
+
+    /// Seal a page under a named scope rather than the default.
+    pub fn write_page_scoped(
+        &mut self,
+        page_id: u32,
+        page_type: PageType,
+        scope: &Scope,
+        payload: &[u8],
+    ) -> Result<()> {
+        if !scope.capability().can_write() {
+            return Err(Error::ReadOnlyScope(scope.name().to_string()));
+        }
+        self.unlock_scope(scope);
+        self.write_inner(page_id, page_type, *scope.id(), payload)
     }
 
     /// One past the highest page id ever allocated.
@@ -225,6 +300,7 @@ impl Pager {
             write_counter: counter,
             nonce: nonce_for(page_id, counter),
             body_len: 4,
+            scope_id: self.default_scope,
         };
         hdr.write_to(&mut buf[0..HEADER_SIZE]);
         buf[HEADER_SIZE..HEADER_SIZE + 4].copy_from_slice(&self.header.free_head.to_le_bytes());
@@ -262,6 +338,16 @@ impl Pager {
     /// fresh nonce. If it would wrap, the write is refused rather than
     /// reusing one.
     pub fn write_page(&mut self, page_id: u32, page_type: PageType, payload: &[u8]) -> Result<()> {
+        self.write_inner(page_id, page_type, self.default_scope, payload)
+    }
+
+    fn write_inner(
+        &mut self,
+        page_id: u32,
+        page_type: PageType,
+        scope_id: [u8; SCOPE_ID_LEN],
+        payload: &[u8],
+    ) -> Result<()> {
         if payload.len() > MAX_PAYLOAD {
             return Err(Error::PayloadTooLarge {
                 len: payload.len(),
@@ -284,12 +370,26 @@ impl Pager {
             write_counter: counter,
             nonce: nonce_for(page_id, counter),
             body_len: payload.len() as u32,
+            scope_id,
         };
         hdr.write_to(&mut buf[0..HEADER_SIZE]);
 
-        // The header is associated data: altering it breaks the tag.
+        // The header is associated data: altering it breaks the tag. The
+        // scope id lives inside it, so a page cannot be relabelled into
+        // another scope without the seal failing.
         let aad = buf[0..HEADER_SIZE].to_vec();
-        let sealed = self.cipher.seal(page_id, counter, &aad, payload)?;
+        let sealed = if scope_id == self.default_scope {
+            self.cipher.seal(page_id, counter, &aad, payload)?
+        } else {
+            let entry = self
+                .keyring
+                .get(&scope_id)
+                .ok_or(Error::ScopeLocked(scope_id))?;
+            if !entry.capability.can_write() {
+                return Err(Error::ReadOnlyScope(hex8(&scope_id)));
+            }
+            entry.cipher.seal(page_id, counter, &aad, payload)?
+        };
         debug_assert!(sealed.len() <= SEALED_SIZE);
         buf[HEADER_SIZE..HEADER_SIZE + sealed.len()].copy_from_slice(&sealed);
 
@@ -336,7 +436,18 @@ impl Pager {
             return Err(Error::Decrypt(page_id));
         }
         let sealed = &buf[HEADER_SIZE..HEADER_SIZE + sealed_len];
-        let plain = self.cipher.open(page_id, hdr.write_counter, aad, sealed)?;
+
+        // Which key opens this page is decided by the page, not the caller.
+        // Lacking it is not a denied request; it is an inability to decrypt.
+        let plain = if hdr.scope_id == self.default_scope {
+            self.cipher.open(page_id, hdr.write_counter, aad, sealed)?
+        } else {
+            let entry = self
+                .keyring
+                .get(&hdr.scope_id)
+                .ok_or(Error::ScopeLocked(hdr.scope_id))?;
+            entry.cipher.open(page_id, hdr.write_counter, aad, sealed)?
+        };
         Ok((hdr.page_type, plain))
     }
 
@@ -347,6 +458,11 @@ impl Pager {
         self.file.sync_all()?;
         Ok(())
     }
+}
+
+/// Short hex rendering of a scope id, for error messages.
+fn hex8(id: &[u8; SCOPE_ID_LEN]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Generate a random salt for a new database.

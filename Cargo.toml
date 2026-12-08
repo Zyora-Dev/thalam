@@ -12,6 +12,8 @@ categories = ["database-implementations"]
 [dependencies]
 aes-gcm = "0.10.3"
 argon2 = "0.5.3"
+hkdf = "0.12.4"
+sha2 = "0.10.8"
 zeroize = { version = "1.8.1", features = ["derive"] }
 rand = "0.8.5"
 crc32fast = "1.4.2"

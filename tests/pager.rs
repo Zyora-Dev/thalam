@@ -169,8 +169,10 @@ fn tampered_header_is_detected() {
     let mut raw = fs::read(&path).unwrap();
     let off = id as usize * PAGE_SIZE;
     raw[off + 4] = PageType::Overflow.to_byte();
-    let crc = crc32fast::hash(&raw[off..off + 32]);
-    raw[off + 32..off + 36].copy_from_slice(&crc.to_le_bytes());
+    // Repair the CRC so only GCM can catch the edit. The header covers
+    // bytes 0..40, with the checksum at 40..44.
+    let crc = crc32fast::hash(&raw[off..off + 40]);
+    raw[off + 40..off + 44].copy_from_slice(&crc.to_le_bytes());
     fs::write(&path, &raw).unwrap();
 
     let mut p = Pager::open(&path, &key()).unwrap();
