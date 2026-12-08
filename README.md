@@ -26,7 +26,8 @@ had those years.
 | JOINs, aggregates, GROUP BY | ⬜ |
 | Vector index (`VECTOR(n)` + HNSW) | ⬜ addon, opt-in |
 
-**236 tests**, clippy clean under `-D warnings`.
+**247 tests**, clippy clean under `-D warnings`, fuzzed with libFuzzer and
+AddressSanitizer.
 
 ## Why
 
@@ -357,9 +358,31 @@ cryptographic design as unreviewed.
 ## Testing
 
 ```
-cargo test     # 36 tests
+cargo test                                    # 247 tests
 cargo clippy --all-targets -- -D warnings
+cargo +nightly fuzz run node_decode -- -max_total_time=60
 ```
+
+Three kinds, because they find different things:
+
+**Hand-written tests** encode what the author believed should happen. They
+are the only ones that can check intent, and the only ones that share the
+implementation's blind spots.
+
+**Property tests** (`tests/properties.rs`) check the B-tree against
+`BTreeMap` across randomly generated operation sequences. If the two ever
+disagree the tree is wrong, with no argument about which behaviour was
+intended. They also assert that decoders never panic on arbitrary bytes and
+that integer key encoding preserves numeric order.
+
+**Fuzzing** (`fuzz/`) runs libFuzzer with AddressSanitizer against every
+place bytes from outside become structure inside: the node decoder, the
+zero-copy reader, row and catalog decoding, arbitrary SQL, and a tampered
+database file. See [fuzz/README.md](fuzz/README.md).
+
+Last run: ~7.3 million executions across six targets, zero crashes. That is
+minutes of fuzzing, not the days a real campaign needs — it establishes
+that the obvious failures are absent, not that none exist.
 
 The tests that matter most are the ones covering silent, unrecoverable
 failures rather than loud ones:
