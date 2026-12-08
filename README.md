@@ -22,11 +22,11 @@ had those years.
 | Independent scope keys — no master opens everything | ✅ done |
 | B+tree — ordered keys, splits, range and prefix scans | ✅ done |
 | SQL — CREATE / INSERT / SELECT / UPDATE / DELETE | ✅ done |
-| Node rebalancing on delete | ⬜ |
+| Node rebalancing on delete | ✅ done |
 | JOINs, aggregates, GROUP BY | ⬜ |
 | Vector index (`VECTOR(n)` + HNSW) | ⬜ addon, opt-in |
 
-**206 tests**, clippy clean under `-D warnings`.
+**236 tests**, clippy clean under `-D warnings`.
 
 ## Why
 
@@ -172,11 +172,17 @@ sideways instead of re-descending. Every node is a page, so every node is
 sealed, logged and recovered by the layers below — the tree holds no
 cryptography of its own.
 
-**Not yet done:** nodes are not merged or rebalanced on delete, so a tree
-under heavy deletion keeps more pages than it needs until they refill.
-Correct, not optimal. Rebalancing is where B-tree implementations
-traditionally hide their worst bugs, so it is waiting for the same
-crash-injection treatment as the rest.
+Deleting merges under-full nodes with a sibling, or borrows one entry when
+merging would overflow, so pages return to the free list rather than
+draining and staying allocated. Measured on a 5,000-row tree:
+
+| State | Leaves | Depth |
+|---|---|---|
+| 5,000 rows | 2,499 | 2 |
+| after deleting 50% | 1,250 | 2 |
+| after deleting 90% | 250 | 1 |
+| after deleting 99% | 17 | 1 |
+| after deleting 100% | 1 | 0 |
 
 ## Scopes: access control without an admin
 
@@ -378,6 +384,11 @@ failures rather than loud ones:
   name
 - `deep_tree_from_large_values` — forces a multi-level tree and checks every
   invariant with `BTree::verify`
+- `structure_is_valid_after_every_delete` — re-verifies the whole tree after
+  each of 600 deletions, since a merge touches three nodes at once and an
+  error in any of them loses a subtree silently
+- `interleaved_inserts_and_deletes` — 3,000 pseudo-random operations checked
+  against a reference set
 - `tree_survives_crash_and_recovery` — 1,500 keys committed, never
   checkpointed, then recovered
 - `a_compromised_secret_exposes_only_its_own_scope` — every secret tried

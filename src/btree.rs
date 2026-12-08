@@ -236,6 +236,12 @@ impl BTree {
     }
 
     /// Remove a key, returning whether it was present.
+    ///
+    /// A node left under-full is merged with a sibling, or borrows from one
+    /// when merging would overflow. Without this a tree that sees heavy
+    /// deletion keeps every page it ever allocated: nodes drain to a few
+    /// keys and stay that way, so scans walk far more pages than they hold
+    /// data and the file never shrinks.
     pub fn remove(&mut self, db: &mut Db, key: &[u8]) -> Result<bool> {
         let descent = self.descend(db, key)?;
         let leaf_page = *descent.path.last().unwrap();
@@ -244,7 +250,155 @@ impl BTree {
             return Ok(false);
         }
         Self::store(db, leaf_page, &leaf)?;
+
+        if leaf.is_underfull() {
+            self.rebalance(db, &descent.path)?;
+        }
         Ok(true)
+    }
+
+    /// Repair an under-full node by merging with or borrowing from a
+    /// sibling, walking up the path as far as the damage reaches.
+    ///
+    /// A merge touches three nodes -- two siblings and their parent -- which
+    /// is why this is the part of a B-tree where data is most often lost
+    /// silently. Every step re-reads what it is about to change rather than
+    /// trusting a stale copy.
+    fn rebalance(&mut self, db: &mut Db, path: &[u32]) -> Result<()> {
+        // The root has no sibling to merge with; it is handled separately.
+        for depth in (1..path.len()).rev() {
+            let page = path[depth];
+            let parent_page = path[depth - 1];
+
+            let node = Self::load(db, page)?;
+            if !node.is_underfull() {
+                break;
+            }
+            let parent = Self::load(db, parent_page)?;
+            let Some(index) = Self::child_index(&parent, page) else {
+                // The parent no longer points here, which means an earlier
+                // step already merged this node away.
+                break;
+            };
+
+            let merged = self.repair_child(db, parent_page, index)?;
+            if !merged {
+                break;
+            }
+        }
+
+        // A root with one child and no keys is a level the tree no longer
+        // needs. Collapsing keeps lookups short, and keeps the root page id
+        // stable so callers' references stay valid.
+        loop {
+            let root = Self::load(db, self.root)?;
+            if root.is_leaf() || !root.keys.is_empty() {
+                break;
+            }
+            let only_child = root.rightmost;
+            let child = Self::load(db, only_child)?;
+            Self::store(db, self.root, &child)?;
+            db.free_page(only_child)?;
+        }
+        Ok(())
+    }
+
+    /// Merge or rebalance the child at `index` with a neighbour.
+    ///
+    /// Returns whether the parent lost a key, which is what might leave the
+    /// parent itself under-full.
+    fn repair_child(&mut self, db: &mut Db, parent_page: u32, index: usize) -> Result<bool> {
+        let parent = Self::load(db, parent_page)?;
+        let child_page = Self::child_at(&parent, index);
+        let child = Self::load(db, child_page)?;
+
+        // Prefer the left sibling, so a merge always folds rightwards into
+        // the lower page and the leaf chain stays in order.
+        let (left_index, right_index) = if index > 0 {
+            (index - 1, index)
+        } else if index < parent.keys.len() {
+            (index, index + 1)
+        } else {
+            return Ok(false); // only child
+        };
+
+        let left_page = Self::child_at(&parent, left_index);
+        let right_page = Self::child_at(&parent, right_index);
+        let mut left = if left_page == child_page {
+            child
+        } else {
+            Self::load(db, left_page)?
+        };
+        let mut right = Self::load(db, right_page)?;
+        let separator = parent.keys[left_index].clone();
+
+        if left.can_merge_with(&right, separator.len()) {
+            if left.is_leaf() {
+                left.absorb_leaf(&mut right);
+            } else {
+                left.absorb_interior(separator, &mut right);
+            }
+            Self::store(db, left_page, &left)?;
+
+            let mut parent = Self::load(db, parent_page)?;
+            Self::remove_child(&mut parent, left_index);
+            Self::store(db, parent_page, &parent)?;
+            db.free_page(right_page)?;
+            return Ok(true);
+        }
+
+        // Too big to merge: move one entry across instead, which leaves
+        // both nodes legal and the parent's key count unchanged.
+        if left.is_leaf() {
+            let new_separator = if left.len() > right.len() {
+                right.borrow_last_from(&mut left)
+            } else {
+                left.borrow_first_from(&mut right)
+            };
+            if let Some(sep) = new_separator {
+                Self::store(db, left_page, &left)?;
+                Self::store(db, right_page, &right)?;
+                let mut parent = Self::load(db, parent_page)?;
+                parent.keys[left_index] = sep;
+                Self::store(db, parent_page, &parent)?;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Position of `child` among a parent's subtrees.
+    fn child_index(parent: &Node, child: u32) -> Option<usize> {
+        if let Some(i) = parent.children.iter().position(|c| *c == child) {
+            return Some(i);
+        }
+        if parent.rightmost == child {
+            return Some(parent.keys.len());
+        }
+        None
+    }
+
+    /// The subtree at `index`, counting `rightmost` as the last.
+    fn child_at(parent: &Node, index: usize) -> u32 {
+        if index < parent.children.len() {
+            parent.children[index]
+        } else {
+            parent.rightmost
+        }
+    }
+
+    /// Drop the separator at `index` and the subtree to its right.
+    fn remove_child(parent: &mut Node, index: usize) {
+        parent.keys.remove(index);
+        // children[index] stays: it is the merged node. The subtree that
+        // followed the separator is the one being removed.
+        if index + 1 < parent.children.len() {
+            parent.children.remove(index + 1);
+        } else {
+            // The removed subtree was `rightmost`, so the last ordinary
+            // child takes its place.
+            parent.rightmost = parent.children.pop().unwrap_or(parent.rightmost);
+        }
+        debug_assert_eq!(parent.children.len(), parent.keys.len());
     }
 
     /// The leftmost leaf, where a full scan begins.

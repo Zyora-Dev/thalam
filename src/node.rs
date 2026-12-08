@@ -54,7 +54,7 @@ pub const MAX_KEY_LEN: usize = 512;
 
 /// A node is split once it exceeds this. Below [`MAX_PAYLOAD`], to leave
 /// room for the entry that triggered the split.
-const SPLIT_THRESHOLD: usize = MAX_PAYLOAD - 256;
+pub const SPLIT_THRESHOLD: usize = MAX_PAYLOAD - 256;
 
 /// What a node holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,6 +387,77 @@ impl Node {
             }
             Err(_) => false,
         }
+    }
+
+    /// Take every entry from `right`, which must sort entirely after this
+    /// node. Used when two siblings are merged.
+    pub fn absorb_leaf(&mut self, right: &mut Node) {
+        debug_assert!(self.is_leaf() && right.is_leaf());
+        debug_assert!(
+            self.keys.is_empty() || right.keys.is_empty() || self.keys.last() < right.keys.first()
+        );
+        self.keys.append(&mut right.keys);
+        self.values.append(&mut right.values);
+        // The merged node takes over the chain link, so a scan skips the
+        // page that is about to be freed.
+        self.next_leaf = right.next_leaf;
+    }
+
+    /// Merge `right` into this interior node, with `separator` between them.
+    ///
+    /// The separator comes down from the parent: it is the key that
+    /// distinguished the two subtrees, and it becomes an ordinary key here
+    /// once they are one node.
+    pub fn absorb_interior(&mut self, separator: Vec<u8>, right: &mut Node) {
+        debug_assert!(!self.is_leaf() && !right.is_leaf());
+        self.keys.push(separator);
+        // This node's rightmost subtree is now an ordinary child, since a
+        // key follows it.
+        self.children.push(self.rightmost);
+        self.keys.append(&mut right.keys);
+        self.children.append(&mut right.children);
+        self.rightmost = right.rightmost;
+        debug_assert_eq!(self.children.len(), self.keys.len());
+    }
+
+    /// Whether this node and `other` would still fit in one page.
+    pub fn can_merge_with(&self, other: &Node, separator_len: usize) -> bool {
+        let extra = if self.is_leaf() {
+            0
+        } else {
+            // An interior merge also absorbs the parent's separator and
+            // promotes a rightmost pointer into the child run.
+            2 + separator_len + 4
+        };
+        self.encoded_len() + other.encoded_len() - NODE_HEADER + extra <= SPLIT_THRESHOLD
+    }
+
+    /// Move the first entry of `right` onto the end of this leaf.
+    ///
+    /// Returns the key that now separates them, for the parent to store.
+    pub fn borrow_first_from(&mut self, right: &mut Node) -> Option<Vec<u8>> {
+        debug_assert!(self.is_leaf() && right.is_leaf());
+        if right.is_empty() {
+            return None;
+        }
+        self.keys.push(right.keys.remove(0));
+        self.values.push(right.values.remove(0));
+        right.keys.first().cloned()
+    }
+
+    /// Move the last entry of `left` onto the front of this leaf.
+    ///
+    /// Returns the key that now separates them.
+    pub fn borrow_last_from(&mut self, left: &mut Node) -> Option<Vec<u8>> {
+        debug_assert!(self.is_leaf() && left.is_leaf());
+        if left.is_empty() {
+            return None;
+        }
+        let key = left.keys.pop().unwrap();
+        let value = left.values.pop().unwrap();
+        self.keys.insert(0, key.clone());
+        self.values.insert(0, value);
+        Some(key)
     }
 
     /// Insert a separator and the child to its right.
