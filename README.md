@@ -19,12 +19,13 @@ had those years.
 | WAL — encrypted records, torn-tail recovery | ✅ done |
 | Crash recovery + commit/rollback/checkpoint | ✅ done |
 | Scopes — per-tenant keys, cryptographic isolation | ✅ done |
+| Independent scope keys — no master opens everything | ✅ done |
 | B+tree — ordered keys, splits, range and prefix scans | ✅ done |
 | Node rebalancing on delete | ⬜ |
 | SQL (parse → plan → execute) | ⬜ next |
 | Vector index (`VECTOR(n)` + HNSW) | ⬜ addon, opt-in |
 
-**126 tests**, clippy clean under `-D warnings`.
+**161 tests**, clippy clean under `-D warnings`.
 
 ## Why
 
@@ -160,11 +161,48 @@ file reveals no list of tenants; the names are nowhere in it. Nothing is
 written when a scope is created, and a database with no scopes behaves
 exactly as if this feature did not exist.
 
+### Two kinds of scope
+
+**Derived scopes** (`db.scope("name")`) take their key from the database
+key. Convenient — nothing to store, nothing to remember — but that one key
+opens every derived scope, so a leaked database key exposes all of them.
+
+**Independent scopes** (`db.create_scope("name", secret)`) get a *randomly
+generated* key, stored only wrapped under that scope's own secret:
+
+```rust
+db.create_scope("acme", b"acme's own secret")?;
+db.create_scope("globex", b"globex's own secret")?;
+
+let mut acme = db.open_scope("acme", b"acme's own secret")?;
+```
+
+There is no master key here. `DEK_globex` is not computable from acme's
+secret, from acme's key, or from the database key — it is random, and the
+only copy is sealed under globex's secret. **A compromised credential
+exposes one tenant and nothing else.**
+
+```rust
+// Rotate a secret without re-encrypting a single page: only the
+// 88-byte keyring entry is rewritten.
+db.rotate_scope_secret("acme", b"old", b"new")?;
+
+// Erasure: delete the wrapped key and the data is unreadable to
+// everyone, including someone who still knows the secret.
+db.destroy_scope_key("departed_customer")?;
+```
+
+This is envelope encryption — the pattern AWS, Azure and WorkOS use with a
+KMS — implemented inside the engine, so one embedded file can hold many
+independently-keyed tenants. SQLCipher and SQLite3 Multiple Ciphers encrypt
+a whole file under one key; the alternative today is a file per tenant.
+
 ### What a scope does and does not guarantee
 
 | | Enforced by |
 |---|---|
 | Scope A cannot read scope B's pages | **cryptography** — hard |
+| One leaked secret exposes one scope | **cryptography** — independent scopes only |
 | Scope names are absent from the file | **cryptography** — hard |
 | Destroyed scope is unreadable | **cryptography**, with caveats below |
 | Read-only cannot write | **API check** — soft |
@@ -182,6 +220,13 @@ than one that is absent:
   key — or who kept the file and can re-derive from the master key and the
   name — can still read it. For regulatory erasure, follow it with a
   checkpoint and compaction.
+- **A live process holding a key in use.** While a tenant's data is being
+  read, its key is in memory. An attacker inside that process has it.
+  Independent keys bound the blast radius to one scope; they cannot create
+  isolation where the data must be plaintext to be used. The database
+  deliberately does **not** try to detect attackers by access pattern —
+  inside an embedded engine there is no caller identity to profile, and a
+  heuristic that reacts is something an attacker can trigger on purpose.
 - **Pages still leak metadata.** Page count, sizes, scope ids and write
   frequency are visible without any key. A scope id is a salted hash, so it
   does not reveal the name, but it does reveal that two pages belong
@@ -283,6 +328,11 @@ failures rather than loud ones:
   invariant with `BTree::verify`
 - `tree_survives_crash_and_recovery` — 1,500 keys committed, never
   checkpointed, then recovered
+- `a_compromised_secret_exposes_only_its_own_scope` — every secret tried
+  against every scope, asserting only the diagonal opens
+- `the_database_key_alone_cannot_open_a_scope` — no backdoor via the file key
+- `identical_secrets_still_produce_independent_scopes` — two tenants sharing
+  a passphrase stay isolated
 - `page_swap_is_detected`, `tampered_header_is_detected`
 
 ## License

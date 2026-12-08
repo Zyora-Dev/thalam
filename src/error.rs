@@ -67,6 +67,21 @@ pub enum Error {
     #[error("scope {0} is read-only")]
     ReadOnlyScope(String),
 
+    /// The secret supplied for a scope did not unwrap its key.
+    ///
+    /// Indistinguishable from a tampered entry by design: saying which
+    /// would hand an attacker an oracle.
+    #[error("wrong secret for scope {0}, or the keyring entry was altered")]
+    WrongScopeSecret(String),
+
+    /// No keyring entry exists for the requested scope.
+    #[error("scope {0} has no key in this database")]
+    UnknownScope(String),
+
+    /// The keyring page is full.
+    #[error("keyring is full ({0} scopes)")]
+    KeyringFull(usize),
+
     /// A key exceeded the inline limit.
     #[error("key is {len} bytes, maximum is {max}")]
     KeyTooLong { len: usize, max: usize },

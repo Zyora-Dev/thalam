@@ -25,9 +25,10 @@ use std::path::{Path, PathBuf};
 
 use crate::crypto::{Key, SALT_LEN};
 use crate::error::{Error, Result};
+use crate::keyring::{KdfCost, Keyring, KeyringEntry};
 use crate::page::{PageType, MAX_PAYLOAD};
 use crate::pager::{random_salt, Pager};
-use crate::scope::{Capability, Scope};
+use crate::scope::{scope_id, Capability, Scope};
 use crate::wal::{RecordKind, Wal};
 
 /// A durable, encrypted page store.
@@ -152,6 +153,192 @@ impl Db {
             }
         }
         Ok(())
+    }
+
+    /// Create a scope with its own independent key.
+    ///
+    /// A fresh random key is generated for this scope and stored only in
+    /// wrapped form, sealed under `secret`. **No other secret in the
+    /// database can unwrap it** — not another scope's, and not the one the
+    /// database was opened with.
+    ///
+    /// That is the difference from [`Db::scope`], which derives its key from
+    /// the database key and therefore shares that key's fate. Use this when
+    /// one compromised credential must not expose every tenant.
+    ///
+    /// ```no_run
+    /// # use thalam::{Db, Key};
+    /// # fn main() -> thalam::Result<()> {
+    /// # let mut db = Db::open("app.db", &Key::from_bytes([0u8;32]))?;
+    /// db.create_scope("tenant_a", b"tenant A's own secret")?;
+    /// let mut a = db.open_scope("tenant_a", b"tenant A's own secret")?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Deriving the wrapping key is deliberately slow (Argon2id), so this
+    /// costs tens of milliseconds. That cost is what makes a stolen file
+    /// expensive to attack.
+    pub fn create_scope(&mut self, name: &str, secret: &[u8]) -> Result<()> {
+        self.create_scope_with_cost(name, secret, KdfCost::Standard)
+    }
+
+    /// As [`Db::create_scope`], with an explicit KDF cost.
+    ///
+    /// Only pass [`KdfCost::Fast`] in tests: it is not secure.
+    pub fn create_scope_with_cost(
+        &mut self,
+        name: &str,
+        secret: &[u8],
+        cost: KdfCost,
+    ) -> Result<()> {
+        let salt = *self.pager.salt();
+        let id = scope_id(&salt, name);
+
+        let mut ring = self.load_keyring()?;
+        if ring.find(&id).is_some() {
+            return Err(Error::Key(format!("scope {name} already exists")));
+        }
+        let (entry, _key) =
+            KeyringEntry::create_with_cost(id, secret, Capability::ReadWrite, cost)?;
+        ring.put(entry);
+        self.store_keyring(&ring)
+    }
+
+    /// Open a scope created with [`Db::create_scope`].
+    ///
+    /// Fails if the secret is wrong or no such scope exists. The two are
+    /// reported differently only when the scope is genuinely absent: a wrong
+    /// secret must not confirm that a scope name exists.
+    pub fn open_scope(&self, name: &str, secret: &[u8]) -> Result<Db> {
+        self.open_scope_with(name, secret, Capability::ReadWrite)
+    }
+
+    /// Open a scope read-only. See [`Capability`] for what that does and
+    /// does not guarantee.
+    pub fn open_scope_read_only(&self, name: &str, secret: &[u8]) -> Result<Db> {
+        self.open_scope_with(name, secret, Capability::ReadOnly)
+    }
+
+    fn open_scope_with(&self, name: &str, secret: &[u8], capability: Capability) -> Result<Db> {
+        let salt = *self.pager.salt();
+        let id = scope_id(&salt, name);
+
+        let mut probe = Pager::open(&self.path, &self.master)?;
+        let ring = Self::read_keyring(&mut probe)?;
+        let entry = ring
+            .find(&id)
+            .ok_or_else(|| Error::UnknownScope(name.to_string()))?;
+        let dek = entry.unwrap_dek(secret)?;
+
+        let scope = Scope::from_key(name, id, dek, capability);
+        let mut pager = Pager::open(&self.path, &self.master)?;
+        pager.set_default_scope(&scope);
+        let wal = Wal::open(wal_path(&self.path), &self.master)?;
+
+        let mut db = Db {
+            pager,
+            wal,
+            pending: HashMap::new(),
+            uncommitted: Vec::new(),
+            path: self.path.clone(),
+            master: self.master.clone(),
+            scope: Some(scope),
+        };
+        db.recover()?;
+        Ok(db)
+    }
+
+    /// Change a scope's secret without re-encrypting its data.
+    ///
+    /// Only the 88-byte keyring entry is rewritten: the data key itself is
+    /// unchanged, so no pages are touched and no other scope is affected.
+    pub fn rotate_scope_secret(
+        &mut self,
+        name: &str,
+        old_secret: &[u8],
+        new_secret: &[u8],
+    ) -> Result<()> {
+        let salt = *self.pager.salt();
+        let id = scope_id(&salt, name);
+        let mut ring = self.load_keyring()?;
+        let entry = ring
+            .find(&id)
+            .ok_or_else(|| Error::UnknownScope(name.to_string()))?;
+        let rotated = entry.rewrap(old_secret, new_secret)?;
+        ring.put(rotated);
+        self.store_keyring(&ring)
+    }
+
+    /// Destroy a scope by deleting its wrapped key.
+    ///
+    /// This is erasure. The wrapped key was the only copy, so once it is
+    /// gone that scope's pages cannot be decrypted by anyone — including
+    /// someone who still knows the secret, and including the holder of the
+    /// database key.
+    ///
+    /// Two honest limits:
+    ///
+    /// - The ciphertext remains on disk until those pages are reused. It is
+    ///   unreadable, not absent. Where regulation requires the bytes to be
+    ///   gone, follow this with a checkpoint and a compaction.
+    /// - Anyone who copied the file *and* its keyring beforehand, or who
+    ///   extracted the data key while the scope was open, is unaffected.
+    pub fn destroy_scope_key(&mut self, name: &str) -> Result<bool> {
+        let salt = *self.pager.salt();
+        let id = scope_id(&salt, name);
+        let mut ring = self.load_keyring()?;
+        let removed = ring.remove(&id);
+        if removed {
+            self.store_keyring(&ring)?;
+            self.pager.lock_scope(&id);
+        }
+        Ok(removed)
+    }
+
+    /// How many independently-keyed scopes this database holds.
+    pub fn scope_count(&self) -> Result<usize> {
+        let mut probe = Pager::open(&self.path, &self.master)?;
+        Ok(Self::read_keyring(&mut probe)?.len())
+    }
+
+    fn read_keyring(pager: &mut Pager) -> Result<Keyring> {
+        let head = pager.keyring_head();
+        if head == 0 {
+            return Ok(Keyring::new());
+        }
+        let body = pager.read_plain_page(head)?;
+        if body.is_empty() {
+            return Ok(Keyring::new());
+        }
+        Keyring::decode(&body)
+    }
+
+    fn load_keyring(&mut self) -> Result<Keyring> {
+        Self::read_keyring(&mut self.pager)
+    }
+
+    /// Write the keyring, allocating its page on first use.
+    ///
+    /// Written directly and synced rather than through the WAL: the keyring
+    /// governs what the WAL's own pages mean, so it must be durable before
+    /// anything that depends on it.
+    fn store_keyring(&mut self, ring: &Keyring) -> Result<()> {
+        let encoded = ring.encode();
+        if encoded.len() > crate::page::PAGE_SIZE - 4 {
+            return Err(Error::KeyringFull(Keyring::capacity(
+                crate::page::PAGE_SIZE - 4,
+            )));
+        }
+        let head = match self.pager.keyring_head() {
+            0 => {
+                let page = self.pager.alloc_page()?;
+                self.pager.set_keyring_head(page)?;
+                page
+            }
+            p => p,
+        };
+        self.pager.write_plain_page(head, &encoded)?;
+        self.pager.sync()
     }
 
     /// Open a handle scoped to `name`.

@@ -48,6 +48,8 @@ pub struct FileHeader {
     pub free_head: u32,
     /// One past the highest page ever allocated.
     pub page_count: u32,
+    /// First keyring page, or 0 if the database has no scopes.
+    pub keyring_head: u32,
 }
 
 impl FileHeader {
@@ -59,16 +61,17 @@ impl FileHeader {
         out[14..30].copy_from_slice(&self.salt);
         out[30..34].copy_from_slice(&self.free_head.to_le_bytes());
         out[34..38].copy_from_slice(&self.page_count.to_le_bytes());
-        let crc = crc32fast::hash(&out[0..38]);
-        out[38..42].copy_from_slice(&crc.to_le_bytes());
+        out[38..42].copy_from_slice(&self.keyring_head.to_le_bytes());
+        let crc = crc32fast::hash(&out[0..42]);
+        out[42..46].copy_from_slice(&crc.to_le_bytes());
     }
 
     fn read_from(buf: &[u8; PAGE_SIZE]) -> Result<FileHeader> {
         if buf[0..8] != MAGIC {
             return Err(Error::BadMagic);
         }
-        let stored_crc = u32::from_le_bytes(buf[38..42].try_into().unwrap());
-        if crc32fast::hash(&buf[0..38]) != stored_crc {
+        let stored_crc = u32::from_le_bytes(buf[42..46].try_into().unwrap());
+        if crc32fast::hash(&buf[0..42]) != stored_crc {
             return Err(Error::Checksum(0));
         }
         let version = u16::from_le_bytes(buf[8..10].try_into().unwrap());
@@ -90,6 +93,7 @@ impl FileHeader {
             salt,
             free_head: u32::from_le_bytes(buf[30..34].try_into().unwrap()),
             page_count: u32::from_le_bytes(buf[34..38].try_into().unwrap()),
+            keyring_head: u32::from_le_bytes(buf[38..42].try_into().unwrap()),
         })
     }
 }
@@ -144,6 +148,7 @@ impl Pager {
             salt,
             free_head: NO_PAGE,
             page_count: FIRST_DATA_PAGE,
+            keyring_head: NO_PAGE,
         };
 
         let default_scope = root_scope_id(&salt);
@@ -183,6 +188,60 @@ impl Pager {
     /// The KDF salt for this file, needed to re-derive a passphrase key.
     pub fn salt(&self) -> &[u8; SALT_LEN] {
         &self.header.salt
+    }
+
+    /// Page holding the keyring, or 0 if the database has no scopes.
+    pub fn keyring_head(&self) -> u32 {
+        self.header.keyring_head
+    }
+
+    /// Record where the keyring lives.
+    pub fn set_keyring_head(&mut self, page: u32) -> Result<()> {
+        self.header.keyring_head = page;
+        self.flush_header()
+    }
+
+    /// Read a page body without decrypting it.
+    ///
+    /// The keyring is stored in the clear: every key inside is already
+    /// sealed under its own scope's secret, and encrypting the page under
+    /// some other key would restore the single point of failure that
+    /// independent scope keys exist to remove.
+    pub fn read_plain_page(&mut self, page_id: u32) -> Result<Vec<u8>> {
+        if page_id < FIRST_DATA_PAGE || page_id >= self.header.page_count {
+            return Err(Error::PageOutOfRange(page_id));
+        }
+        let offset = Self::offset_of(page_id);
+        if offset + PAGE_SIZE as u64 > self.file.metadata()?.len() {
+            return Ok(Vec::new());
+        }
+        let mut buf = [0u8; PAGE_SIZE];
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(&mut buf)?;
+        let len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        if len > PAGE_SIZE - 4 {
+            return Err(Error::Corrupt("plain page length out of range".into()));
+        }
+        Ok(buf[4..4 + len].to_vec())
+    }
+
+    /// Write a page body without encrypting it. See [`Pager::read_plain_page`].
+    pub fn write_plain_page(&mut self, page_id: u32, body: &[u8]) -> Result<()> {
+        if page_id < FIRST_DATA_PAGE || page_id >= self.header.page_count {
+            return Err(Error::PageOutOfRange(page_id));
+        }
+        if body.len() > PAGE_SIZE - 4 {
+            return Err(Error::PayloadTooLarge {
+                len: body.len(),
+                max: PAGE_SIZE - 4,
+            });
+        }
+        let mut buf = [0u8; PAGE_SIZE];
+        buf[0..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        buf[4..4 + body.len()].copy_from_slice(body);
+        self.file.seek(SeekFrom::Start(Self::offset_of(page_id)))?;
+        self.file.write_all(&buf)?;
+        Ok(())
     }
 
     /// Add a scope's key to the keyring, allowing its pages to be opened.

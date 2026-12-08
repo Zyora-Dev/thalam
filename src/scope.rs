@@ -160,6 +160,19 @@ impl Scope {
         })
     }
 
+    /// Build a scope around a key that already exists.
+    ///
+    /// Used for independently-keyed scopes, whose keys come from the
+    /// keyring rather than from derivation.
+    pub fn from_key(name: &str, id: [u8; SCOPE_ID_LEN], key: Key, capability: Capability) -> Scope {
+        Scope {
+            name: name.to_string(),
+            id,
+            key,
+            capability,
+        }
+    }
+
     /// The scope's name.
     pub fn name(&self) -> &str {
         &self.name

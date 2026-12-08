@@ -13,10 +13,22 @@ fn main() -> thalam::Result<()> {
     let mut tree = BTree::create(&mut db)?;
 
     // One ordered key space. A "table" is a key prefix.
-    tree.insert(&mut db, b"schema:users", b"id INTEGER, name TEXT, email TEXT")?;
-    tree.insert(&mut db, b"schema:orders", b"id INTEGER, user INTEGER, amount INTEGER")?;
+    tree.insert(
+        &mut db,
+        b"schema:users",
+        b"id INTEGER, name TEXT, email TEXT",
+    )?;
+    tree.insert(
+        &mut db,
+        b"schema:orders",
+        b"id INTEGER, user INTEGER, amount INTEGER",
+    )?;
 
-    tree.insert(&mut db, b"users:0001", b"(1, 'Rajesh', 'rajesh@example.in')")?;
+    tree.insert(
+        &mut db,
+        b"users:0001",
+        b"(1, 'Rajesh', 'rajesh@example.in')",
+    )?;
     tree.insert(&mut db, b"users:0002", b"(2, 'Priya', 'priya@example.in')")?;
     tree.insert(&mut db, b"users:0003", b"(3, 'Anand', 'anand@example.in')")?;
 
@@ -37,23 +49,39 @@ fn main() -> thalam::Result<()> {
 
     println!("SELECT * FROM users          -- prefix scan over users:");
     for (k, v) in tree.prefix(&mut db, b"users:")? {
-        println!("  {:<12} {}", String::from_utf8_lossy(&k), String::from_utf8_lossy(&v));
+        println!(
+            "  {:<12} {}",
+            String::from_utf8_lossy(&k),
+            String::from_utf8_lossy(&v)
+        );
     }
 
     println!("\nSELECT * FROM orders");
     for (k, v) in tree.prefix(&mut db, b"orders:")? {
-        println!("  {:<12} {}", String::from_utf8_lossy(&k), String::from_utf8_lossy(&v));
+        println!(
+            "  {:<12} {}",
+            String::from_utf8_lossy(&k),
+            String::from_utf8_lossy(&v)
+        );
     }
 
     println!("\nWHERE email = 'priya@example.in'   -- index lookup, then row fetch");
     if let Some(row_key) = tree.get(&mut db, b"idx:users.email:priya@example.in")? {
         let row = tree.get(&mut db, &row_key)?.unwrap();
-        println!("  {} -> {}", String::from_utf8_lossy(&row_key), String::from_utf8_lossy(&row));
+        println!(
+            "  {} -> {}",
+            String::from_utf8_lossy(&row_key),
+            String::from_utf8_lossy(&row)
+        );
     }
 
     println!("\nCollection (schemaless, same tree)");
     for (k, v) in tree.prefix(&mut db, b"docs:")? {
-        println!("  {:<10} {}", String::from_utf8_lossy(&k), String::from_utf8_lossy(&v));
+        println!(
+            "  {:<10} {}",
+            String::from_utf8_lossy(&k),
+            String::from_utf8_lossy(&v)
+        );
     }
 
     let stats = tree.verify(&mut db)?;
