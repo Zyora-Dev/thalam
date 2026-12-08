@@ -66,14 +66,17 @@
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
+pub mod btree;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod node;
 pub mod page;
 pub mod pager;
 pub mod scope;
 pub mod wal;
 
+pub use btree::{BTree, TreeStats};
 pub use crypto::Key;
 pub use db::Db;
 pub use error::{Error, Result};

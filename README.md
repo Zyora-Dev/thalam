@@ -19,11 +19,12 @@ had those years.
 | WAL — encrypted records, torn-tail recovery | ✅ done |
 | Crash recovery + commit/rollback/checkpoint | ✅ done |
 | Scopes — per-tenant keys, cryptographic isolation | ✅ done |
-| B-tree | ⬜ next |
-| SQL (parse → plan → execute) | ⬜ |
+| B+tree — ordered keys, splits, range and prefix scans | ✅ done |
+| Node rebalancing on delete | ⬜ |
+| SQL (parse → plan → execute) | ⬜ next |
 | Vector index (`VECTOR(n)` + HNSW) | ⬜ addon, opt-in |
 
-**91 tests**, clippy clean under `-D warnings`.
+**126 tests**, clippy clean under `-D warnings`.
 
 ## Why
 
@@ -79,6 +80,50 @@ let mut db = Db::open_with_passphrase("app.db", b"a passphrase")?;
 
 Keys come from a passphrase (Argon2id, salt stored in the file header),
 from raw bytes, or from an environment variable holding 64 hex characters.
+
+## How data is stored
+
+One encrypted B+tree holds everything. Tables, collections and indexes are
+key prefixes in a single ordered key space — the same design SQLite and
+Postgres use:
+
+```
+Key                             Value
+──────────────────────────────────────────────────────
+schema:users                    column definitions
+users:0001                      (1, 'Rajesh', 'rajesh@…')
+users:0002                      (2, 'Priya',  'priya@…')
+orders:0001                     (1, user=2, 4999)
+idx:users.email:priya@…         users:0002        ← secondary index
+docs:a1                         {"kind":"note"}   ← schemaless
+```
+
+So `SELECT * FROM users` is a prefix scan, and
+`WHERE email = '…'` is an index lookup followed by a row fetch. A table and
+a collection differ only in how the value bytes are interpreted — which is
+how SQL and document storage share one engine instead of needing two.
+
+```rust
+let mut tree = BTree::create(&mut db)?;
+tree.insert(&mut db, b"users:0001", b"(1, 'Rajesh')")?;
+
+tree.get(&mut db, b"users:0001")?;              // point lookup
+tree.range(&mut db, b"users:0001", b"users:0100")?;  // ordered range
+tree.prefix(&mut db, b"users:")?;               // whole "table"
+```
+
+Run `cargo run --example tables` to see it.
+
+Values live only in leaves, and leaves are chained, so a range scan walks
+sideways instead of re-descending. Every node is a page, so every node is
+sealed, logged and recovered by the layers below — the tree holds no
+cryptography of its own.
+
+**Not yet done:** nodes are not merged or rebalanced on delete, so a tree
+under heavy deletion keeps more pages than it needs until they refill.
+Correct, not optimal. Rebalancing is where B-tree implementations
+traditionally hide their worst bugs, so it is waiting for the same
+crash-injection treatment as the rest.
 
 ## Scopes: access control without an admin
 
@@ -234,6 +279,10 @@ failures rather than loud ones:
   tenant's pages
 - `scope_names_are_not_written_to_disk` — greps the raw file for a tenant
   name
+- `deep_tree_from_large_values` — forces a multi-level tree and checks every
+  invariant with `BTree::verify`
+- `tree_survives_crash_and_recovery` — 1,500 keys committed, never
+  checkpointed, then recovered
 - `page_swap_is_detected`, `tampered_header_is_detected`
 
 ## License

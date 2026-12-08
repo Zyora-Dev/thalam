@@ -66,6 +66,18 @@ pub enum Error {
     /// A write was attempted with a read-only scope key.
     #[error("scope {0} is read-only")]
     ReadOnlyScope(String),
+
+    /// A key exceeded the inline limit.
+    #[error("key is {len} bytes, maximum is {max}")]
+    KeyTooLong { len: usize, max: usize },
+
+    /// An encoded node exceeded the page body.
+    #[error("node is {len} bytes, maximum is {max}")]
+    NodeTooLarge { len: usize, max: usize },
+
+    /// Structurally invalid data that passed authentication.
+    #[error("corrupt: {0}")]
+    Corrupt(String),
 }
 
 fn hex8(id: &[u8; 8]) -> String {
