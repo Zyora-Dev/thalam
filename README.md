@@ -37,10 +37,11 @@ has not had those years.
 | B+tree — splits, merges, range and prefix scans | done |
 | SQL — CREATE / INSERT / SELECT / UPDATE / DELETE | done |
 | CLI — `create`, `exec`, `shell`, `info`, scopes | done |
+| Vectors — `VECTOR(n)`, filtered nearest-neighbour search | done |
 | JOINs, aggregates, GROUP BY | not implemented |
-| Vector index (`VECTOR(n)` + HNSW) | planned |
+| HNSW index for vectors | planned |
 
-**283 tests**, clippy clean under `-D warnings`, fuzzed with libFuzzer and
+**313 tests**, clippy clean under `-D warnings`, fuzzed with libFuzzer and
 AddressSanitizer, differentially tested against SQLite.
 
 ## Why
@@ -64,6 +65,44 @@ rather than by a `WHERE` clause the application has to get right every time.
 | [docs/API.md](docs/API.md) | Using Thalam from Rust |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, and its limits |
 | [fuzz/README.md](fuzz/README.md) | Fuzzing targets and results |
+
+## Vector search
+
+```sql
+CREATE TABLE docs (
+    id        INTEGER PRIMARY KEY,
+    category  TEXT NOT NULL,
+    embedding VECTOR(1536)
+);
+
+SELECT title FROM docs
+WHERE category = 'engineering'
+ORDER BY embedding <-> '[0.1, -0.2, …]'
+LIMIT 10;
+```
+
+`<->` is L2, `<=>` cosine, `<#>` inner product — the same operators
+pgvector uses.
+
+**The `WHERE` clause narrows candidates before ranking.** Rank first and
+filter afterwards and `LIMIT 10` returns however many of the global nearest
+happen to match, often far fewer than ten. That is the failure mode this
+feature exists to avoid, and
+[`filtering_happens_before_ranking`](tests/vectors.rs) is the test for it.
+
+Embeddings are encrypted like everything else — an embedding is derived
+from its source text and leaks a great deal about it. A 1536-dimension
+vector is 6 KiB, larger than a page, so vectors live on overflow page
+chains, sealed individually.
+
+Combined with scopes, a tenant's vector search cannot reach another
+tenant's embeddings: the pages are ciphertext under a key that session
+never held.
+
+**Currently a brute-force scan** — every candidate is compared. Fine to
+roughly 50,000 vectors; an HNSW index is the next step.
+
+Run `cargo run --example vectors` to see it.
 
 ## Multi-tenancy
 
@@ -115,7 +154,7 @@ and the write path still decodes and re-encodes a full node per insert.
 ## Testing
 
 ```sh
-cargo test                                    # 283 tests
+cargo test                                    # 313 tests
 cargo clippy --all-targets -- -D warnings
 cargo +nightly fuzz run node_decode -- -max_total_time=60
 cargo bench

@@ -30,14 +30,19 @@ use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ColumnOption, Expr, FromTable, Query, SelectItem,
     SetExpr, Statement, TableFactor, Value as SqlValue,
 };
-use sqlparser::dialect::GenericDialect;
+// The PostgreSQL dialect, not the generic one, because only it lexes the
+// `<->` and `<#>` distance operators. Verified against the parser rather
+// than assumed: the generic dialect rejects both outright.
+use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use crate::btree::BTree;
 use crate::catalog::{Column, TableDef, SCHEMA_PREFIX};
 use crate::db::Db;
 use crate::error::{Error, Result};
+use crate::overflow::{self, OverflowRef, INLINE_LIMIT};
 use crate::value::{decode_row, encode_row, DataType, Value};
+use crate::vector::{Metric, Vector};
 
 /// What a statement produced.
 #[derive(Debug, Clone, PartialEq)]
@@ -135,7 +140,7 @@ impl Sql {
     /// caller's to decide with [`Db::commit`], so several statements can be
     /// made atomic together.
     pub fn execute(&mut self, db: &mut Db, sql: &str) -> Result<Outcome> {
-        let statements = Parser::parse_sql(&GenericDialect {}, sql)
+        let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
             .map_err(|e| Error::Sql(format!("parse error: {e}")))?;
         if statements.is_empty() {
             return Ok(Outcome::Done);
@@ -238,6 +243,15 @@ impl Sql {
                 if primary_key.is_some() {
                     return Err(Error::Sql("only one primary key is supported".into()));
                 }
+                // Keys are compared as byte strings and vectors have no
+                // total order, which is exactly why they are searched by
+                // distance instead.
+                if data_type.dimension().is_some() {
+                    return Err(Error::Sql(format!(
+                        "column {} cannot be a PRIMARY KEY: vectors have no total order",
+                        col.name.value
+                    )));
+                }
                 primary_key = Some(i);
             }
             columns.push(Column {
@@ -335,7 +349,29 @@ impl Sql {
 
             let mut values = vec![Value::Null; table.columns.len()];
             for (slot, expr) in target.iter().zip(row_exprs) {
-                values[*slot] = literal(expr)?;
+                let mut value = literal(expr)?;
+                // A vector column accepts its literal as text, which is the
+                // only array syntax a generic SQL dialect will parse.
+                if let (DataType::Vector(dimension), Value::Text(text)) =
+                    (table.columns[*slot].data_type, &value)
+                {
+                    let parsed = parse_vector_literal(text).ok_or_else(|| {
+                        Error::Sql(format!(
+                            "column {}.{} expects a vector literal like '[0.1, 0.2]'",
+                            table.name, table.columns[*slot].name
+                        ))
+                    })?;
+                    if parsed.dimension() != dimension {
+                        return Err(Error::Sql(format!(
+                            "column {}.{} expects {dimension} dimensions, got {}",
+                            table.name,
+                            table.columns[*slot].name,
+                            parsed.dimension()
+                        )));
+                    }
+                    value = Value::Vector(parsed);
+                }
+                values[*slot] = value;
             }
 
             // Fill an absent integer primary key from the rowid counter, so
@@ -396,7 +432,8 @@ impl Sql {
                 }
             }
 
-            self.tree.insert(db, &row_key, &encode_row(&values))?;
+            let encoded = Self::encode_row_spilling(db, &values)?;
+            self.tree.insert(db, &row_key, &encoded)?;
             for col in table.indexed_columns() {
                 let i = table.column_index(&col.name).unwrap();
                 if values[i].is_null() {
@@ -440,14 +477,13 @@ impl Sql {
             return Err(Error::Sql("HAVING is not supported".into()));
         }
 
-        // ORDER BY parses into the Query rather than the Select, so a
-        // check on the Select alone would let it through and return
-        // primary-key order as though it had been applied.
-        if q.order_by.is_some() {
-            return Err(Error::Sql(
-                "ORDER BY is not supported: rows come back in primary key order".into(),
-            ));
-        }
+        // ORDER BY parses into the Query rather than the Select, so a check
+        // on the Select alone would let it through and silently return
+        // primary-key order. Only nearest-neighbour ordering is supported.
+        let nearest = match &q.order_by {
+            Some(order_by) => Some(parse_vector_order(order_by)?),
+            None => None,
+        };
         if q.offset.is_some() {
             return Err(Error::Sql("OFFSET is not supported".into()));
         }
@@ -457,7 +493,17 @@ impl Sql {
 
         let name = table_from(&select.from[0].relation)?;
         let table = self.load_table(db, &name)?;
+
+        // The predicate runs first, then rows are ranked by distance. Doing
+        // it the other way round -- rank, then filter -- is the mistake that
+        // makes filtered vector search return three rows when ten were
+        // asked for, because most of the nearest neighbours failed the
+        // WHERE clause.
         let mut rows = self.fetch(db, &table, select.selection.as_ref())?;
+
+        if let Some(order) = &nearest {
+            rank_by_distance(&table, &mut rows, order)?;
+        }
 
         if let Some(limit) = &q.limit {
             if let Value::Integer(n) = literal(limit)? {
@@ -486,20 +532,21 @@ impl Sql {
             Plan::PointLookup(pk) => {
                 let key = table.row_key(&pk)?;
                 if let Some(bytes) = self.tree.get(db, &key)? {
-                    rows.push(decode_row(&bytes)?);
+                    rows.push(Self::decode_row_resolving(db, &bytes)?);
                 }
             }
             Plan::IndexLookup { column, value } => {
                 let index_key = table.index_key(&column, &value)?;
                 if let Some(row_key) = self.tree.get(db, &index_key)? {
                     if let Some(bytes) = self.tree.get(db, &row_key)? {
-                        rows.push(decode_row(&bytes)?);
+                        rows.push(Self::decode_row_resolving(db, &bytes)?);
                     }
                 }
             }
             Plan::Scan => {
-                for (_, bytes) in self.tree.prefix(db, &table.row_prefix())? {
-                    rows.push(decode_row(&bytes)?);
+                let raw = self.tree.prefix(db, &table.row_prefix())?;
+                for (_, bytes) in raw {
+                    rows.push(Self::decode_row_resolving(db, &bytes)?);
                 }
             }
         }
@@ -711,10 +758,52 @@ impl Sql {
                 }
             }
 
-            self.tree.insert(db, &key, &encode_row(&new_row))?;
+            let encoded = Self::encode_row_spilling(db, &new_row)?;
+            self.tree.insert(db, &key, &encoded)?;
             count += 1;
         }
         Ok(Outcome::Affected(count))
+    }
+
+    /// Encode a row, moving values too large to fit inline onto overflow
+    /// pages.
+    ///
+    /// A 1536-dimension embedding is 6 KiB, larger than a whole 4 KiB page,
+    /// so vectors cannot be stored in a leaf at all. The leaf keeps an
+    /// eight-byte reference instead.
+    fn encode_row_spilling(db: &mut Db, values: &[Value]) -> Result<Vec<u8>> {
+        let mut spilled = Vec::with_capacity(values.len());
+        for value in values {
+            let inline = encode_value_len(value);
+            if inline <= INLINE_LIMIT {
+                spilled.push(value.clone());
+                continue;
+            }
+            let mut bytes = Vec::new();
+            value.encode(&mut bytes);
+            let reference = overflow::write(db, &bytes)?;
+            spilled.push(Value::Overflow(reference.first_page, reference.total_len));
+        }
+        Ok(encode_row(&spilled))
+    }
+
+    /// Restore any values that were spilled to overflow pages.
+    fn decode_row_resolving(db: &mut Db, bytes: &[u8]) -> Result<Vec<Value>> {
+        let mut values = decode_row(bytes)?;
+        for value in &mut values {
+            if let Value::Overflow(first_page, total_len) = *value {
+                let raw = overflow::read(
+                    db,
+                    OverflowRef {
+                        first_page,
+                        total_len,
+                    },
+                )?;
+                let (restored, _) = Value::decode(&raw)?;
+                *value = restored;
+            }
+        }
+        Ok(values)
     }
 
     /// The row key for an already-fetched row.
@@ -727,6 +816,146 @@ impl Sql {
             ))),
         }
     }
+}
+
+/// A nearest-neighbour ordering: which column, which query vector, which
+/// metric.
+#[derive(Debug, Clone)]
+struct VectorOrder {
+    column: String,
+    query: Vector,
+    metric: Metric,
+}
+
+/// Parse `ORDER BY <column> <-> '<vector>'`.
+///
+/// The operators mirror pgvector's, so a query written for one engine reads
+/// the same on the other:
+///
+/// | operator | metric |
+/// |---|---|
+/// | `<->` | L2 |
+/// | `<=>` | cosine |
+/// | `<#>` | negative inner product |
+fn parse_vector_order(order_by: &sqlparser::ast::OrderBy) -> Result<VectorOrder> {
+    let exprs = &order_by.exprs;
+    if exprs.len() != 1 {
+        return Err(Error::Sql(
+            "ORDER BY supports exactly one vector distance expression".into(),
+        ));
+    }
+    let order = &exprs[0];
+    if order.asc == Some(false) {
+        return Err(Error::Sql(
+            "ORDER BY ... DESC is not supported for vector distance: \
+             nearest-first is the only useful order"
+                .into(),
+        ));
+    }
+
+    let Expr::BinaryOp { left, op, right } = &order.expr else {
+        return Err(Error::Sql(
+            "ORDER BY is supported only for vector distance, as in \
+             `ORDER BY embedding <-> '[0.1, 0.2]'`"
+                .into(),
+        ));
+    };
+
+    // How the PostgreSQL dialect reports each operator, confirmed against
+    // the parser: `<=>` is lexed as Spaceship, the other two as Custom.
+    let metric = match op {
+        BinaryOperator::Spaceship => Metric::Cosine,
+        BinaryOperator::Custom(symbol) => match symbol.as_str() {
+            "<->" => Metric::L2,
+            "<=>" => Metric::Cosine,
+            "<#>" => Metric::Dot,
+            other => {
+                return Err(Error::Sql(format!(
+                    "unknown distance operator `{other}`; use <-> (L2), \
+                     <=> (cosine) or <#> (inner product)"
+                )))
+            }
+        },
+        other => {
+            return Err(Error::Sql(format!(
+                "`{other}` is not a distance operator; use <-> (L2), \
+                 <=> (cosine) or <#> (inner product)"
+            )))
+        }
+    };
+
+    let Expr::Identifier(ident) = left.as_ref() else {
+        return Err(Error::Sql(
+            "the left side of a distance operator must be a column".into(),
+        ));
+    };
+
+    let query = match literal(right.as_ref())? {
+        Value::Text(text) => parse_vector_literal(&text).ok_or_else(|| {
+            Error::Sql("the query vector must look like '[0.1, 0.2, 0.3]'".into())
+        })?,
+        Value::Vector(v) => v,
+        other => {
+            return Err(Error::Sql(format!(
+                "expected a query vector, found {other}"
+            )))
+        }
+    };
+
+    Ok(VectorOrder {
+        column: ident.value.clone(),
+        query,
+        metric,
+    })
+}
+
+/// Sort rows nearest-first by distance from the query vector.
+///
+/// Rows whose vector is NULL are dropped rather than sorted to the end: a
+/// row with no embedding has no distance, and ranking it at all would be
+/// inventing one.
+fn rank_by_distance(
+    table: &TableDef,
+    rows: &mut Vec<Vec<Value>>,
+    order: &VectorOrder,
+) -> Result<()> {
+    let index = table
+        .column_index(&order.column)
+        .ok_or_else(|| Error::Sql(format!("no such column: {}.{}", table.name, order.column)))?;
+    let dimension = table.columns[index].data_type.dimension().ok_or_else(|| {
+        Error::Sql(format!(
+            "column {}.{} is {}, not a vector",
+            table.name,
+            order.column,
+            table.columns[index].data_type.name()
+        ))
+    })?;
+    if order.query.dimension() != dimension {
+        return Err(Error::Sql(format!(
+            "query vector has {} dimensions, column {}.{} has {dimension}",
+            order.query.dimension(),
+            table.name,
+            order.column
+        )));
+    }
+
+    let mut scored = Vec::with_capacity(rows.len());
+    for row in std::mem::take(rows) {
+        let Value::Vector(v) = &row[index] else {
+            continue;
+        };
+        let distance = v.distance(&order.query, order.metric)?;
+        scored.push((distance, row));
+    }
+
+    // Distances are finite by construction -- Vector::new rejects NaN and
+    // infinity -- so this comparison cannot encounter an incomparable pair.
+    scored.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .expect("vector distances are finite by construction")
+    });
+    rows.extend(scored.into_iter().map(|(_, row)| row));
+    Ok(())
 }
 
 // ---- expression evaluation ----
@@ -888,6 +1117,25 @@ fn compare(left: &Value, op: &BinaryOperator, right: &Value) -> Result<Truth> {
 
 // ---- parsing helpers ----
 
+/// Parse a vector literal, written as a bracketed list in a string:
+/// `'[0.1, -0.2, 0.3]'`.
+///
+/// SQL has no array literal syntax that `sqlparser` accepts in a generic
+/// dialect, so the text form keeps queries portable and keeps the parser
+/// unmodified.
+fn parse_vector_literal(text: &str) -> Option<Vector> {
+    let inner = text.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut values = Vec::new();
+    for part in inner.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        values.push(part.parse::<f32>().ok()?);
+    }
+    Vector::new(values).ok()
+}
+
 fn literal(expr: &Expr) -> Result<Value> {
     match expr {
         Expr::Value(v) => match v {
@@ -936,6 +1184,26 @@ fn literal(expr: &Expr) -> Result<Value> {
 
 fn map_type(ty: &sqlparser::ast::DataType) -> Result<DataType> {
     use sqlparser::ast::DataType as T;
+
+    // VECTOR(n) is not standard SQL, so sqlparser hands it back as a custom
+    // type with its argument as a string.
+    if let T::Custom(name, args) = ty {
+        let name = name.to_string().to_ascii_lowercase();
+        if name == "vector" {
+            let dimension = args
+                .first()
+                .and_then(|a| a.parse::<usize>().ok())
+                .ok_or_else(|| Error::Sql("VECTOR needs a dimension, as in VECTOR(768)".into()))?;
+            if dimension == 0 || dimension > crate::vector::MAX_DIMENSION {
+                return Err(Error::Sql(format!(
+                    "VECTOR dimension must be between 1 and {}",
+                    crate::vector::MAX_DIMENSION
+                )));
+            }
+            return Ok(DataType::Vector(dimension));
+        }
+    }
+
     Ok(match ty {
         T::Int(_) | T::Integer(_) | T::BigInt(_) | T::SmallInt(_) | T::TinyInt(_) => {
             DataType::Integer
@@ -960,6 +1228,13 @@ fn table_from(factor: &TableFactor) -> Result<String> {
         TableFactor::Table { name, .. } => object_name(name),
         other => Err(Error::Sql(format!("unsupported FROM clause: {other}"))),
     }
+}
+
+/// Bytes a value occupies when encoded inline.
+fn encode_value_len(value: &Value) -> usize {
+    let mut buf = Vec::new();
+    value.encode(&mut buf);
+    buf.len()
 }
 
 fn first_word(s: &str) -> String {

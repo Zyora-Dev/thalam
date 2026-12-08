@@ -96,7 +96,21 @@ impl TableDef {
     pub fn indexed_columns(&self) -> Vec<&Column> {
         self.columns
             .iter()
-            .filter(|c| c.unique && !c.primary_key)
+            .filter(|c| {
+                // A secondary index is an ordered mapping from value to row
+                // key, and vectors have no total order -- which is exactly
+                // why they are searched by distance instead.
+                c.unique && !c.primary_key && c.data_type.dimension().is_none()
+            })
+            .collect()
+    }
+
+    /// Columns holding vectors, with their dimensions.
+    pub fn vector_columns(&self) -> Vec<(usize, &Column, usize)> {
+        self.columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.data_type.dimension().map(|d| (i, c, d)))
             .collect()
     }
 
@@ -110,6 +124,8 @@ impl TableDef {
             out.extend_from_slice(&(c.name.len() as u16).to_le_bytes());
             out.extend_from_slice(c.name.as_bytes());
             out.push(c.data_type.tag());
+            // Carries VECTOR(n)'s dimension; zero for every other type.
+            out.extend_from_slice(&c.data_type.tag_parameter().to_le_bytes());
             let mut flags = 0u8;
             if c.nullable {
                 flags |= 0b001;
@@ -166,12 +182,15 @@ impl TableDef {
             need(pos, 2, "column name length")?;
             let len = u16::from_le_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
             pos += 2;
-            need(pos, len + 2, "column")?;
+            need(pos, len + 6, "column")?;
             let cname = String::from_utf8(buf[pos..pos + len].to_vec())
                 .map_err(|_| Error::Corrupt("catalog: column name not utf-8".into()))?;
             pos += len;
-            let data_type = DataType::from_tag(buf[pos])?;
+            let tag = buf[pos];
             pos += 1;
+            let parameter = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            let data_type = DataType::from_tag(tag, parameter)?;
             let flags = buf[pos];
             pos += 1;
             columns.push(Column {

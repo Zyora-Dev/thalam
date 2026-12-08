@@ -29,9 +29,58 @@ CREATE TABLE users (
 | `TEXT`, `VARCHAR`, `CHAR` | UTF-8 strings |
 | `BLOB`, `BYTEA`, `BINARY` | arbitrary bytes |
 | `BOOLEAN`, `BOOL` | `true` / `false` |
+| `VECTOR(n)` | an `n`-dimension `f32` embedding |
 
 Column types are **enforced**, unlike SQLite's dynamic typing. Inserting
 text into an `INTEGER` column is an error rather than a stored string.
+
+### Vectors
+
+```sql
+CREATE TABLE docs (
+    id        INTEGER PRIMARY KEY,
+    title     TEXT NOT NULL,
+    category  TEXT NOT NULL,
+    embedding VECTOR(1536)
+);
+
+INSERT INTO docs (title, embedding) VALUES ('a doc', '[0.1, -0.2, ...]');
+
+SELECT title FROM docs
+WHERE category = 'engineering'
+ORDER BY embedding <-> '[0.1, -0.2, ...]'
+LIMIT 10;
+```
+
+Vectors are written as a bracketed list in a string literal, because no
+array syntax parses in a portable SQL dialect.
+
+| Operator | Metric |
+|---|---|
+| `<->` | L2 (squared Euclidean) |
+| `<=>` | cosine |
+| `<#>` | negative inner product |
+
+All three order nearest-first.
+
+**The `WHERE` clause is applied before ranking.** That is the whole point:
+rank first and filter afterwards, and `LIMIT 10` returns however many of
+the global nearest happen to match — often far fewer than ten. Thalam
+narrows the candidate set first, so ten matching rows come back.
+
+Dimension is part of the column's type. A vector of the wrong length is
+rejected at insert rather than producing a meaningless distance later, and
+a query vector of the wrong length is rejected too.
+
+Rows whose vector is `NULL` are excluded from a ranked result: a row with no
+embedding has no distance, and ranking it would be inventing one.
+
+A vector cannot be a `PRIMARY KEY` or carry a B-tree index — there is no
+total order on vectors, which is why they are searched by distance.
+
+**This is a brute-force scan.** Every candidate row is compared, which is
+fine to roughly 50,000 vectors and becomes the bottleneck well before a
+million. An HNSW index is the next step.
 
 ### INSERT
 
@@ -123,7 +172,8 @@ Each of these is an error, not a silent approximation:
 - `JOIN` of any kind
 - `GROUP BY`, `HAVING`, aggregates (`COUNT`, `SUM`, `AVG`, …)
 - Subqueries
-- `ORDER BY`, `DISTINCT`, `OFFSET` — rows come back in primary key order
+- `ORDER BY` on anything but vector distance, `DISTINCT`, `OFFSET` — rows
+  otherwise come back in primary key order
 - `ALTER TABLE`
 - Transactions spanning statements (`BEGIN` / `COMMIT`); durability is
   controlled by the caller through `Db::commit`
@@ -139,9 +189,10 @@ rows.
 
 `ORDER BY` parses into the enclosing query rather than the `SELECT`, so a
 check on the `SELECT` alone misses it — and rows come back in primary key
-order as though the clause had been applied.
+order as though the clause had been applied. It is now accepted only for
+vector distance and rejected otherwise.
 
-Both now error, and both have regression tests.
+Both have regression tests.
 
 ## Storage layout
 

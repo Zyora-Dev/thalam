@@ -59,6 +59,14 @@ fn render(v: &Value) -> String {
         Value::Text(s) => s.clone(),
         Value::Blob(b) => format!("blob:{}", b.len()),
         Value::Boolean(b) => b.to_string(),
+        // SQLite has no vector type, so these never appear in a comparison
+        // against it. Rendered for completeness rather than compared.
+        Value::Vector(v) => format!("vector:{}", v.dimension()),
+        // An internal reference. Reaching a caller would be a bug, so make
+        // it loud rather than rendering something plausible.
+        Value::Overflow(page, len) => {
+            panic!("unresolved overflow reference leaked to a caller: {len} bytes at page {page}")
+        }
     }
 }
 

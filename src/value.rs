@@ -18,6 +18,7 @@
 //!   0.0 compare equal while encoding differently.
 
 use crate::error::{Error, Result};
+use crate::vector::Vector;
 
 /// A single column value.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +29,15 @@ pub enum Value {
     Text(String),
     Blob(Vec<u8>),
     Boolean(bool),
+    /// A fixed-dimension embedding. Dimension lives in the column's type,
+    /// so two vectors in one column are always comparable.
+    Vector(Vector),
+    /// A value held on overflow pages: first page, total length.
+    ///
+    /// Never returned to a caller — the SQL layer resolves it on read and
+    /// creates it on write. It exists so a leaf entry can stay small when
+    /// the value does not fit.
+    Overflow(u32, u32),
 }
 
 /// A column's declared type.
@@ -38,16 +48,27 @@ pub enum DataType {
     Text,
     Blob,
     Boolean,
+    /// `VECTOR(n)`, carrying its dimension.
+    Vector(usize),
 }
 
 impl DataType {
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> String {
         match self {
-            DataType::Integer => "INTEGER",
-            DataType::Real => "REAL",
-            DataType::Text => "TEXT",
-            DataType::Blob => "BLOB",
-            DataType::Boolean => "BOOLEAN",
+            DataType::Integer => "INTEGER".into(),
+            DataType::Real => "REAL".into(),
+            DataType::Text => "TEXT".into(),
+            DataType::Blob => "BLOB".into(),
+            DataType::Boolean => "BOOLEAN".into(),
+            DataType::Vector(n) => format!("VECTOR({n})"),
+        }
+    }
+
+    /// Dimension, for a vector column.
+    pub fn dimension(self) -> Option<usize> {
+        match self {
+            DataType::Vector(n) => Some(n),
+            _ => None,
         }
     }
 
@@ -58,16 +79,26 @@ impl DataType {
             DataType::Text => 3,
             DataType::Blob => 4,
             DataType::Boolean => 5,
+            DataType::Vector(_) => 6,
         }
     }
 
-    pub fn from_tag(b: u8) -> Result<DataType> {
+    /// Dimension written alongside the tag, 0 for non-vector types.
+    pub fn tag_parameter(self) -> u32 {
+        match self {
+            DataType::Vector(n) => n as u32,
+            _ => 0,
+        }
+    }
+
+    pub fn from_tag(b: u8, parameter: u32) -> Result<DataType> {
         match b {
             1 => Ok(DataType::Integer),
             2 => Ok(DataType::Real),
             3 => Ok(DataType::Text),
             4 => Ok(DataType::Blob),
             5 => Ok(DataType::Boolean),
+            6 => Ok(DataType::Vector(parameter as usize)),
             n => Err(Error::Corrupt(format!("unknown data type {n}"))),
         }
     }
@@ -87,6 +118,9 @@ impl Value {
             Value::Text(_) => Some(DataType::Text),
             Value::Blob(_) => Some(DataType::Blob),
             Value::Boolean(_) => Some(DataType::Boolean),
+            Value::Vector(v) => Some(DataType::Vector(v.dimension())),
+            // A reference, not a value: it has no user-visible type.
+            Value::Overflow(..) => None,
         }
     }
 
@@ -96,15 +130,18 @@ impl Value {
     /// column would surprise anyone who has used SQL before. Nothing else
     /// converts implicitly.
     pub fn fits(&self, ty: DataType) -> bool {
-        matches!(
-            (self, ty),
-            (Value::Null, _)
-                | (Value::Integer(_), DataType::Integer | DataType::Real)
-                | (Value::Real(_), DataType::Real)
-                | (Value::Text(_), DataType::Text)
-                | (Value::Blob(_), DataType::Blob)
-                | (Value::Boolean(_), DataType::Boolean)
-        )
+        match (self, ty) {
+            (Value::Null, _) => true,
+            (Value::Integer(_), DataType::Integer | DataType::Real) => true,
+            (Value::Real(_), DataType::Real) => true,
+            (Value::Text(_), DataType::Text) => true,
+            (Value::Blob(_), DataType::Blob) => true,
+            (Value::Boolean(_), DataType::Boolean) => true,
+            // Dimension is part of the type: a 768-dimension vector in a
+            // VECTOR(1536) column would make every distance meaningless.
+            (Value::Vector(v), DataType::Vector(n)) => v.dimension() == n,
+            _ => false,
+        }
     }
 
     /// Encode for use in a B-tree key, preserving sort order.
@@ -123,6 +160,14 @@ impl Value {
             Value::Boolean(b) => Ok(vec![u8::from(*b)]),
             Value::Real(_) => Err(Error::Sql(
                 "REAL columns cannot be used as a key: NaN has no total order".into(),
+            )),
+            Value::Vector(_) => Err(Error::Sql(
+                "VECTOR columns cannot be used as a key: there is no total order \
+                 on vectors, which is why they are searched by distance"
+                    .into(),
+            )),
+            Value::Overflow(..) => Err(Error::Sql(
+                "an overflow reference cannot be used as a key".into(),
             )),
             Value::Null => Err(Error::Sql("NULL cannot be used as a key".into())),
         }
@@ -153,6 +198,17 @@ impl Value {
             Value::Boolean(b) => {
                 out.push(5);
                 out.push(u8::from(*b));
+            }
+            Value::Vector(v) => {
+                out.push(6);
+                let bytes = v.encode();
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(&bytes);
+            }
+            Value::Overflow(page, len) => {
+                out.push(7);
+                out.extend_from_slice(&page.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
             }
         }
     }
@@ -211,6 +267,34 @@ impl Value {
                 }
                 Ok((Value::Boolean(buf[1] != 0), 2))
             }
+            6 => {
+                if buf.len() < 5 {
+                    return Err(Error::Corrupt("value: truncated vector length".into()));
+                }
+                let len = u32::from_le_bytes(buf[1..5].try_into().unwrap()) as usize;
+                if buf.len() < 5 + len {
+                    return Err(Error::Corrupt("value: truncated vector".into()));
+                }
+                if len % 4 != 0 {
+                    return Err(Error::Corrupt(
+                        "value: vector length not a multiple of 4".into(),
+                    ));
+                }
+                let vector = Vector::decode(&buf[5..5 + len], len / 4)?;
+                Ok((Value::Vector(vector), 5 + len))
+            }
+            7 => {
+                if buf.len() < 9 {
+                    return Err(Error::Corrupt("value: truncated overflow reference".into()));
+                }
+                Ok((
+                    Value::Overflow(
+                        u32::from_le_bytes(buf[1..5].try_into().unwrap()),
+                        u32::from_le_bytes(buf[5..9].try_into().unwrap()),
+                    ),
+                    9,
+                ))
+            }
             n => Err(Error::Corrupt(format!("value: unknown tag {n}"))),
         }
     }
@@ -225,6 +309,8 @@ impl std::fmt::Display for Value {
             Value::Text(s) => write!(f, "{s}"),
             Value::Blob(b) => write!(f, "<{} bytes>", b.len()),
             Value::Boolean(b) => write!(f, "{b}"),
+            Value::Vector(v) => write!(f, "{v}"),
+            Value::Overflow(page, len) => write!(f, "<{len} bytes at page {page}>"),
         }
     }
 }

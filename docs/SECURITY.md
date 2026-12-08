@@ -106,6 +106,14 @@ disk until those pages are reused. Where regulation requires the bytes to be
 gone, follow it with a checkpoint and a compaction. Anyone who copied the
 file and its keyring beforehand is unaffected.
 
+**Vector index structure, once one exists.** Brute-force search touches
+only sealed pages and leaks nothing beyond the access patterns already
+noted. An HNSW graph would be different: the graph itself encodes which
+vectors are near which, so building one over encrypted embeddings would
+leak distance relationships even though the vectors stay ciphertext. That
+is an open research problem, and it will be documented when the index
+lands rather than claimed away.
+
 **Key management.** Thalam does not decide where your key lives. Reading it
 from an environment variable, a file, or a KMS is your choice, and the usual
 hazards apply.
@@ -132,7 +140,7 @@ key, so there is nothing to detect.
 
 ## Testing
 
-- 283 tests, including property tests against `BTreeMap` and differential
+- 313 tests, including property tests against `BTreeMap` and differential
   tests against SQLite
 - Fuzzed with libFuzzer and AddressSanitizer: ~7.3 million executions
   across six targets, zero crashes. One target corrupts a real database file
