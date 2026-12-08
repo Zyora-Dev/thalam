@@ -89,10 +89,31 @@ impl Sqlite {
         Sqlite { _dir: dir, conn }
     }
 
+    /// Re-parses every statement, matching what Thalam does today.
     fn fill(&mut self, n: usize) {
         let tx = self.conn.transaction().unwrap();
         for i in 0..n {
             tx.execute_batch(&insert(i)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    /// Parses once and binds parameters, which Thalam cannot do yet.
+    fn fill_prepared(&mut self, n: usize) {
+        let tx = self.conn.transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO items (id, name, email, score) VALUES (?1, ?2, ?3, ?4)")
+                .unwrap();
+            for i in 0..n {
+                stmt.execute(rusqlite::params![
+                    i as i64,
+                    format!("name {i}"),
+                    format!("user{i}@example.in"),
+                    (i % 1000) as i64
+                ])
+                .unwrap();
+            }
         }
         tx.commit().unwrap();
     }
@@ -108,7 +129,13 @@ fn insert(i: usize) -> String {
 
 // ---- benchmarks ----
 
-/// Single-row inserts, each parsed and written individually.
+/// Inserts, with the parsing path made comparable on both sides.
+///
+/// SQLite's figure here comes from `execute_batch` inside one transaction,
+/// which re-parses each statement exactly as Thalam does. The
+/// `*_prepared` variants show what SQLite gains from prepared statements —
+/// an optimisation Thalam does not have yet, so counting it against
+/// Thalam's engine would be measuring the wrong thing.
 fn inserts(c: &mut Criterion) {
     let mut group = c.benchmark_group("insert_1k_rows");
     group.throughput(Throughput::Elements(1000));
@@ -139,6 +166,22 @@ fn inserts(c: &mut Criterion) {
         b.iter_batched(
             || Sqlite::new(false),
             |mut s| s.fill(1000),
+            BatchSize::PerIteration,
+        )
+    });
+
+    group.bench_function("sqlcipher_prepared", |b| {
+        b.iter_batched(
+            || Sqlite::new(true),
+            |mut s| s.fill_prepared(1000),
+            BatchSize::PerIteration,
+        )
+    });
+
+    group.bench_function("sqlite_plaintext_prepared", |b| {
+        b.iter_batched(
+            || Sqlite::new(false),
+            |mut s| s.fill_prepared(1000),
             BatchSize::PerIteration,
         )
     });
@@ -231,6 +274,24 @@ fn index_lookups(c: &mut Criterion) {
         b.iter(|| {
             for i in (0..100).map(|k| k * 100) {
                 let id: i64 = sc
+                    .conn
+                    .query_row(
+                        "SELECT id FROM items WHERE email = ?1",
+                        [format!("user{i}@example.in")],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(id, i as i64);
+            }
+        })
+    });
+
+    let mut sl = Sqlite::new(false);
+    sl.fill(ROWS);
+    group.bench_function("sqlite_plaintext", |b| {
+        b.iter(|| {
+            for i in (0..100).map(|k| k * 100) {
+                let id: i64 = sl
                     .conn
                     .query_row(
                         "SELECT id FROM items WHERE email = ?1",

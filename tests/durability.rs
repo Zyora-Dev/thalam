@@ -297,3 +297,220 @@ fn many_pages_survive_a_crash() {
         assert_eq!(db.read_page(*id).unwrap().1, format!("row {i}").as_bytes());
     }
 }
+
+/// Log records are written at commit rather than at each write, so a page
+/// touched repeatedly produces one record instead of many. These tests
+/// cover what that change could break.
+mod coalescing {
+    use super::*;
+
+    /// Only the final state of a page may be logged, and it must be the
+    /// state the last write left.
+    #[test]
+    fn repeated_writes_keep_only_the_last_value() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("t.db");
+
+        let id = {
+            let mut db = Db::create(&path, &key()).unwrap();
+            let id = db.alloc_page().unwrap();
+            for generation in 0..100u32 {
+                db.write_page(
+                    id,
+                    PageType::BTreeLeaf,
+                    format!("gen {generation}").as_bytes(),
+                )
+                .unwrap();
+            }
+            db.commit().unwrap();
+            id
+        };
+
+        let mut db = Db::open(&path, &key()).unwrap();
+        assert_eq!(db.read_page(id).unwrap().1, b"gen 99");
+    }
+
+    /// Coalescing must not lose a page that was written only once.
+    #[test]
+    fn every_touched_page_is_logged() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("t.db");
+
+        let ids = {
+            let mut db = Db::create(&path, &key()).unwrap();
+            let mut ids = Vec::new();
+            for i in 0..200u32 {
+                let id = db.alloc_page().unwrap();
+                db.write_page(id, PageType::BTreeLeaf, format!("page {i}").as_bytes())
+                    .unwrap();
+                ids.push((id, i));
+            }
+            // Touch some of them again, so the set is a mix.
+            for (id, i) in ids.iter().take(50) {
+                db.write_page(
+                    *id,
+                    PageType::BTreeLeaf,
+                    format!("page {i} again").as_bytes(),
+                )
+                .unwrap();
+            }
+            db.commit().unwrap();
+            ids
+        };
+
+        let mut db = Db::open(&path, &key()).unwrap();
+        for (n, (id, i)) in ids.iter().enumerate() {
+            let expected = if n < 50 {
+                format!("page {i} again")
+            } else {
+                format!("page {i}")
+            };
+            assert_eq!(
+                db.read_page(*id).unwrap().1,
+                expected.as_bytes(),
+                "page {id} wrong after coalesced commit"
+            );
+        }
+    }
+
+    /// A crash before commit must leave no trace, even after many writes to
+    /// the same page.
+    #[test]
+    fn uncommitted_repeated_writes_vanish() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("t.db");
+
+        let id = {
+            let mut db = Db::create(&path, &key()).unwrap();
+            let id = db.alloc_page().unwrap();
+            db.write_page(id, PageType::BTreeLeaf, b"committed")
+                .unwrap();
+            db.commit().unwrap();
+
+            for generation in 0..100u32 {
+                db.write_page(
+                    id,
+                    PageType::BTreeLeaf,
+                    format!("GHOST {generation}").as_bytes(),
+                )
+                .unwrap();
+            }
+            // Crash before commit.
+            id
+        };
+
+        let mut db = Db::open(&path, &key()).unwrap();
+        assert_eq!(db.read_page(id).unwrap().1, b"committed");
+    }
+
+    /// Several commits in sequence must each be durable, with later ones
+    /// superseding earlier writes to the same page.
+    #[test]
+    fn successive_commits_supersede_correctly() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("t.db");
+
+        let id = {
+            let mut db = Db::create(&path, &key()).unwrap();
+            let id = db.alloc_page().unwrap();
+            for round in 0..10u32 {
+                for attempt in 0..5u32 {
+                    db.write_page(
+                        id,
+                        PageType::BTreeLeaf,
+                        format!("round {round} attempt {attempt}").as_bytes(),
+                    )
+                    .unwrap();
+                }
+                db.commit().unwrap();
+            }
+            id
+        };
+
+        let mut db = Db::open(&path, &key()).unwrap();
+        assert_eq!(db.read_page(id).unwrap().1, b"round 9 attempt 4");
+    }
+
+    /// Rollback after repeated writes must restore the committed state.
+    #[test]
+    fn rollback_after_repeated_writes() {
+        let dir = tempdir().unwrap();
+        let mut db = Db::create(dir.path().join("t.db"), &key()).unwrap();
+
+        let id = db.alloc_page().unwrap();
+        db.write_page(id, PageType::BTreeLeaf, b"keep this")
+            .unwrap();
+        db.commit().unwrap();
+
+        for i in 0..50u32 {
+            db.write_page(id, PageType::BTreeLeaf, format!("discard {i}").as_bytes())
+                .unwrap();
+        }
+        db.rollback().unwrap();
+
+        assert_eq!(db.read_page(id).unwrap().1, b"keep this");
+    }
+
+    /// A tree built entirely within one transaction must survive a crash.
+    #[test]
+    fn coalesced_tree_survives_crash() {
+        use thalam::BTree;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("t.db");
+
+        let root = {
+            let mut db = Db::create(&path, &key()).unwrap();
+            let mut tree = BTree::create(&mut db).unwrap();
+            // Every one of these hits the same few leaves repeatedly, which
+            // is exactly what coalescing collapses.
+            for i in 0..3000u32 {
+                tree.insert(&mut db, format!("k{i:06}").as_bytes(), b"value")
+                    .unwrap();
+            }
+            db.commit().unwrap();
+            tree.root()
+        };
+
+        let mut db = Db::open(&path, &key()).unwrap();
+        let tree = BTree::open(root);
+        let stats = tree.verify(&mut db).unwrap();
+        assert_eq!(stats.entries, 3000, "coalesced tree lost entries");
+        for i in (0..3000u32).step_by(97) {
+            assert!(tree
+                .contains(&mut db, format!("k{i:06}").as_bytes())
+                .unwrap());
+        }
+    }
+
+    /// Coalescing must not reduce how much the log actually holds: the
+    /// recovered state has to match what a reader saw before the crash.
+    #[test]
+    fn recovered_state_matches_pre_crash_reads() {
+        use thalam::BTree;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("t.db");
+
+        let (root, before) = {
+            let mut db = Db::create(&path, &key()).unwrap();
+            let mut tree = BTree::create(&mut db).unwrap();
+            for i in 0..1000u32 {
+                tree.insert(
+                    &mut db,
+                    format!("k{i:04}").as_bytes(),
+                    format!("v{i}").as_bytes(),
+                )
+                .unwrap();
+            }
+            db.commit().unwrap();
+            let before = tree.scan(&mut db).unwrap();
+            (tree.root(), before)
+        };
+
+        let mut db = Db::open(&path, &key()).unwrap();
+        let tree = BTree::open(root);
+        let after = tree.scan(&mut db).unwrap();
+        assert_eq!(after, before, "recovery diverged from the pre-crash view");
+    }
+}
