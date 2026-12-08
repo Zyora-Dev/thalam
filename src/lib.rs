@@ -71,6 +71,7 @@ pub mod catalog;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod hnsw;
 pub mod keyring;
 pub mod node;
 pub mod overflow;

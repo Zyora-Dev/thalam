@@ -78,9 +78,18 @@ embedding has no distance, and ranking it would be inventing one.
 A vector cannot be a `PRIMARY KEY` or carry a B-tree index — there is no
 total order on vectors, which is why they are searched by distance.
 
-**This is a brute-force scan.** Every candidate row is compared, which is
-fine to roughly 50,000 vectors and becomes the bottleneck well before a
-million. An HNSW index is the next step.
+**Search is currently bounded by reading rows, not by comparing vectors.**
+
+An HNSW index exists and is used for bounded queries on large tables, but
+it does not yet make them faster. Measured at 20,000 rows of 32 dimensions:
+the graph search takes 0.157 ms against 0.268 ms for brute force, while
+reading every row from the tree takes 1.82 ms. Both searches run after that
+read, so the index optimises the part that was never the bottleneck.
+
+Fixing it means storing vectors separately from rows, so a query reads only
+the candidates it needs. That is a storage change rather than an index one,
+and it is the next piece of work. Until then, expect scan-like performance
+regardless of table size.
 
 ### INSERT
 

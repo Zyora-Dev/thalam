@@ -565,3 +565,215 @@ fn many_vectors_rank_correctly() {
     // The next four are 249 and 251, then 248 and 252, in some order.
     assert!(ids[1..3].contains(&249) && ids[1..3].contains(&251));
 }
+
+/// Queries large enough to use the HNSW index must agree with the exact
+/// scan they replace. An index that quietly returns different rows is
+/// worse than no index.
+mod indexed {
+    use super::*;
+
+    /// Above the index threshold, so the planner uses the graph.
+    fn large_table(sql: &mut Sql, db: &mut Db, rows: usize) {
+        sql.execute(
+            db,
+            "CREATE TABLE docs (
+                id       INTEGER PRIMARY KEY,
+                bucket   TEXT NOT NULL,
+                embedding VECTOR(8)
+            )",
+        )
+        .unwrap();
+
+        for i in 0..rows {
+            // Spread along one axis so expected ranking is predictable.
+            let mut values = vec![0.0f32; 8];
+            values[0] = i as f32;
+            values[1] = (i % 7) as f32;
+            let bucket = if i % 4 == 0 { "keep" } else { "drop" };
+            sql.execute(
+                db,
+                &format!(
+                    "INSERT INTO docs (id, bucket, embedding) VALUES ({i}, '{bucket}', {})",
+                    vec_literal(&values)
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn indexed_results_match_the_exact_scan() {
+        let (_d, mut db, mut sql) = fresh();
+        large_table(&mut sql, &mut db, 3_000);
+
+        let mut query = vec![0.0f32; 8];
+        query[0] = 1500.0;
+        query[1] = 3.0;
+
+        // With LIMIT the planner may use the index; without it, it ranks
+        // exactly. The top rows must agree either way.
+        let indexed = sql
+            .execute(
+                &mut db,
+                &format!(
+                    "SELECT id FROM docs ORDER BY embedding <-> {} LIMIT 10",
+                    vec_literal(&query)
+                ),
+            )
+            .unwrap();
+        let exact = sql
+            .execute(
+                &mut db,
+                &format!(
+                    "SELECT id FROM docs ORDER BY embedding <-> {}",
+                    vec_literal(&query)
+                ),
+            )
+            .unwrap();
+
+        assert_eq!(indexed.rows().len(), 10);
+        let exact_top: Vec<&Value> = exact.rows().iter().take(10).map(|r| &r[0]).collect();
+        let indexed_ids: Vec<&Value> = indexed.rows().iter().map(|r| &r[0]).collect();
+
+        // Recall is not guaranteed to be perfect, but the nearest must be
+        // found and most of the top ten must agree.
+        assert_eq!(indexed_ids[0], exact_top[0], "nearest row differs");
+        let overlap = indexed_ids
+            .iter()
+            .filter(|id| exact_top.contains(id))
+            .count();
+        assert!(
+            overlap >= 8,
+            "indexed query agreed on only {overlap}/10 rows with the exact scan"
+        );
+    }
+
+    /// A filtered query must honour the predicate even when it goes through
+    /// the index, which covers the whole table.
+    #[test]
+    fn indexed_filtered_query_honours_the_predicate() {
+        let (_d, mut db, mut sql) = fresh();
+        large_table(&mut sql, &mut db, 3_000);
+
+        let mut query = vec![0.0f32; 8];
+        query[0] = 1500.0;
+
+        let out = sql
+            .execute(
+                &mut db,
+                &format!(
+                    "SELECT id, bucket FROM docs WHERE bucket = 'keep' \
+                     ORDER BY embedding <-> {} LIMIT 10",
+                    vec_literal(&query)
+                ),
+            )
+            .unwrap();
+
+        assert_eq!(
+            out.rows().len(),
+            10,
+            "asked for 10 matching rows, got {}",
+            out.rows().len()
+        );
+        for row in out.rows() {
+            assert_eq!(
+                row[1],
+                Value::Text("keep".into()),
+                "index returned a row the WHERE clause excluded"
+            );
+        }
+    }
+
+    /// Inserting more rows must invalidate the index rather than serve a
+    /// stale graph.
+    #[test]
+    fn index_reflects_later_inserts() {
+        let (_d, mut db, mut sql) = fresh();
+        large_table(&mut sql, &mut db, 2_500);
+
+        let mut query = vec![0.0f32; 8];
+        query[0] = 9_999.0;
+
+        // Nothing is near the query yet.
+        let before = sql
+            .execute(
+                &mut db,
+                &format!(
+                    "SELECT id FROM docs ORDER BY embedding <-> {} LIMIT 1",
+                    vec_literal(&query)
+                ),
+            )
+            .unwrap();
+        assert_ne!(before.rows()[0][0], Value::Integer(99_999));
+
+        // Insert an exact match and ask again.
+        let mut exact = vec![0.0f32; 8];
+        exact[0] = 9_999.0;
+        sql.execute(
+            &mut db,
+            &format!(
+                "INSERT INTO docs (id, bucket, embedding) VALUES (99999, 'keep', {})",
+                vec_literal(&exact)
+            ),
+        )
+        .unwrap();
+
+        let after = sql
+            .execute(
+                &mut db,
+                &format!(
+                    "SELECT id FROM docs ORDER BY embedding <-> {} LIMIT 1",
+                    vec_literal(&query)
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            after.rows()[0][0],
+            Value::Integer(99_999),
+            "a stale index hid a newly inserted exact match"
+        );
+    }
+
+    /// Deleting rows must not leave them reachable through the index.
+    #[test]
+    fn index_reflects_deletions() {
+        let (_d, mut db, mut sql) = fresh();
+        large_table(&mut sql, &mut db, 2_500);
+
+        let mut query = vec![0.0f32; 8];
+        query[0] = 1_000.0;
+        query[1] = 6.0;
+
+        let before = sql
+            .execute(
+                &mut db,
+                &format!(
+                    "SELECT id FROM docs ORDER BY embedding <-> {} LIMIT 1",
+                    vec_literal(&query)
+                ),
+            )
+            .unwrap();
+        let nearest = before.rows()[0][0].clone();
+
+        let id = match nearest {
+            Value::Integer(i) => i,
+            other => panic!("expected an integer id, got {other:?}"),
+        };
+        sql.execute(&mut db, &format!("DELETE FROM docs WHERE id = {id}"))
+            .unwrap();
+
+        let after = sql
+            .execute(
+                &mut db,
+                &format!(
+                    "SELECT id FROM docs ORDER BY embedding <-> {} LIMIT 5",
+                    vec_literal(&query)
+                ),
+            )
+            .unwrap();
+        assert!(
+            !after.rows().iter().any(|r| r[0] == Value::Integer(id)),
+            "a deleted row was returned from the index"
+        );
+    }
+}

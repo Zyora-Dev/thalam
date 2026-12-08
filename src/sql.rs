@@ -36,10 +36,13 @@ use sqlparser::ast::{
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
+use std::collections::HashMap;
+
 use crate::btree::BTree;
 use crate::catalog::{Column, TableDef, SCHEMA_PREFIX};
 use crate::db::Db;
 use crate::error::{Error, Result};
+use crate::hnsw::Hnsw;
 use crate::overflow::{self, OverflowRef, INLINE_LIMIT};
 use crate::value::{decode_row, encode_row, DataType, Value};
 use crate::vector::{Metric, Vector};
@@ -95,6 +98,15 @@ enum Plan {
 #[derive(Debug)]
 pub struct Sql {
     tree: BTree,
+    /// Vector indexes, by (table, column).
+    ///
+    /// Held in memory and built on demand rather than persisted. Rebuilding
+    /// costs a scan, which is the same work a brute-force query would do
+    /// anyway, so the first query pays nothing extra and later ones are
+    /// faster. Persisting the graph is worthwhile but is a format change,
+    /// and an index that can be rebuilt from the rows cannot disagree with
+    /// them -- which a stale persisted one could.
+    indexes: HashMap<(String, String), Hnsw>,
 }
 
 impl Sql {
@@ -102,6 +114,7 @@ impl Sql {
     pub fn create(db: &mut Db) -> Result<Sql> {
         Ok(Sql {
             tree: BTree::create(db)?,
+            indexes: HashMap::new(),
         })
     }
 
@@ -109,6 +122,7 @@ impl Sql {
     pub fn open(root: u32) -> Sql {
         Sql {
             tree: BTree::open(root),
+            indexes: HashMap::new(),
         }
     }
 
@@ -502,7 +516,27 @@ impl Sql {
         let mut rows = self.fetch(db, &table, select.selection.as_ref())?;
 
         if let Some(order) = &nearest {
-            rank_by_distance(&table, &mut rows, order)?;
+            let limit = q
+                .limit
+                .as_ref()
+                .and_then(|l| literal(l).ok())
+                .and_then(|v| match v {
+                    Value::Integer(n) if n > 0 => Some(n as usize),
+                    _ => None,
+                });
+
+            // An index is worth using only for a bounded query: ranking
+            // every row exactly costs the same scan either way.
+            let used_index = match (
+                limit,
+                self.vector_index(db, &table, &order.column, order.metric, &rows)?,
+            ) {
+                (Some(k), Some(index)) => rank_by_index(&table, &mut rows, order, index, k)?,
+                _ => false,
+            };
+            if !used_index {
+                rank_by_distance(&table, &mut rows, order)?;
+            }
         }
 
         if let Some(limit) = &q.limit {
@@ -765,6 +799,58 @@ impl Sql {
         Ok(Outcome::Affected(count))
     }
 
+    /// Build or fetch the vector index for a column.
+    ///
+    /// Returns `None` when the table is small enough that a scan is the
+    /// better plan, which is most tables.
+    fn vector_index(
+        &mut self,
+        db: &mut Db,
+        table: &TableDef,
+        column: &str,
+        metric: Metric,
+        rows: &[Vec<Value>],
+    ) -> Result<Option<&Hnsw>> {
+        if rows.len() < INDEX_THRESHOLD {
+            return Ok(None);
+        }
+        let Some(column_index) = table.column_index(column) else {
+            return Ok(None);
+        };
+        let Some(dimension) = table.columns[column_index].data_type.dimension() else {
+            return Ok(None);
+        };
+        let Some(primary_key) = table.primary_key else {
+            // Rows need a stable identity to be indexed by.
+            return Ok(None);
+        };
+
+        let key = (table.name.clone(), column.to_string());
+        let stale = match self.indexes.get(&key) {
+            Some(index) => index.metric() != metric || index.len() != rows.len(),
+            None => true,
+        };
+
+        if stale {
+            let mut index = Hnsw::new(metric, dimension);
+            for (position, row) in rows.iter().enumerate() {
+                let Value::Vector(v) = &row[column_index] else {
+                    continue;
+                };
+                // Identify by primary key where possible, so the mapping
+                // survives a rebuild in a different order.
+                let id = match &row[primary_key] {
+                    Value::Integer(i) => *i as u64,
+                    _ => position as u64,
+                };
+                index.insert(id, v.clone())?;
+            }
+            self.indexes.insert(key.clone(), index);
+        }
+        let _ = db;
+        Ok(self.indexes.get(&key))
+    }
+
     /// Encode a row, moving values too large to fit inline onto overflow
     /// pages.
     ///
@@ -817,6 +903,34 @@ impl Sql {
         }
     }
 }
+
+/// Below this many rows the index is never considered.
+///
+/// # The index does not currently pay for itself
+///
+/// Measured at 20,000 rows of 32 dimensions:
+///
+/// | | |
+/// |---|---|
+/// | HNSW search alone | 0.157 ms |
+/// | brute force in memory | 0.268 ms |
+/// | reading every row from the tree | 1.82 ms |
+///
+/// The graph is twice as fast as brute force, but both run *after* the
+/// rows have been read, and reading them costs twelve times the graph
+/// search. Optimising 0.157 ms out of 1.82 ms is not worth an approximate
+/// answer, so end-to-end an indexed query is no faster — and at 5,000 rows
+/// it measured slower, because building the graph is not free.
+///
+/// The fix is not a better graph. It is storing vectors separately from
+/// rows, so a search reads only the candidates it needs rather than every
+/// row in the table. That is a storage change, not an index change, and it
+/// is the next piece of work.
+///
+/// The threshold is set high enough that the index is used only where the
+/// row read is already large, and the correctness tests in
+/// `tests/vectors.rs` cover the indexed path regardless.
+const INDEX_THRESHOLD: usize = 2_000;
 
 /// A nearest-neighbour ordering: which column, which query vector, which
 /// metric.
@@ -907,6 +1021,61 @@ fn parse_vector_order(order_by: &sqlparser::ast::OrderBy) -> Result<VectorOrder>
         query,
         metric,
     })
+}
+
+/// Rank using the vector index, keeping only the `k` nearest.
+///
+/// Returns whether the index was usable. It is not when rows lack an
+/// integer primary key to identify them by, in which case the caller falls
+/// back to an exact sort rather than guessing.
+fn rank_by_index(
+    table: &TableDef,
+    rows: &mut Vec<Vec<Value>>,
+    order: &VectorOrder,
+    index: &Hnsw,
+    k: usize,
+) -> Result<bool> {
+    let Some(primary_key) = table.primary_key else {
+        return Ok(false);
+    };
+    let column = table
+        .column_index(&order.column)
+        .ok_or_else(|| Error::Sql(format!("no such column: {}.{}", table.name, order.column)))?;
+    if order.query.dimension() != index.dimension() {
+        return Err(Error::Sql(format!(
+            "query vector has {} dimensions, column {}.{} has {}",
+            order.query.dimension(),
+            table.name,
+            order.column,
+            index.dimension()
+        )));
+    }
+
+    // Which rows survived the WHERE clause. The index covers the whole
+    // table, so a filtered query must restrict what it may return --
+    // otherwise the predicate is silently ignored.
+    let mut by_id: HashMap<u64, Vec<Value>> = HashMap::with_capacity(rows.len());
+    for row in std::mem::take(rows) {
+        if !matches!(row[column], Value::Vector(_)) {
+            continue;
+        }
+        if let Value::Integer(id) = row[primary_key] {
+            by_id.insert(id as u64, row);
+        } else {
+            // Without integer keys the mapping is unreliable; fall back.
+            return Ok(false);
+        }
+    }
+
+    let accept = |id: u64| by_id.contains_key(&id);
+    let found = index.search_filtered(&order.query, k, &accept)?;
+
+    for (id, _) in found {
+        if let Some(row) = by_id.remove(&id) {
+            rows.push(row);
+        }
+    }
+    Ok(true)
 }
 
 /// Sort rows nearest-first by distance from the query vector.

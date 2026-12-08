@@ -39,9 +39,9 @@ has not had those years.
 | CLI — `create`, `exec`, `shell`, `info`, scopes | done |
 | Vectors — `VECTOR(n)`, filtered nearest-neighbour search | done |
 | JOINs, aggregates, GROUP BY | not implemented |
-| HNSW index for vectors | planned |
+| HNSW index — built, correct, not yet faster | see below |
 
-**313 tests**, clippy clean under `-D warnings`, fuzzed with libFuzzer and
+**330 tests**, clippy clean under `-D warnings`, fuzzed with libFuzzer and
 AddressSanitizer, differentially tested against SQLite.
 
 ## Why
@@ -99,10 +99,33 @@ Combined with scopes, a tenant's vector search cannot reach another
 tenant's embeddings: the pages are ciphertext under a key that session
 never held.
 
-**Currently a brute-force scan** — every candidate is compared. Fine to
-roughly 50,000 vectors; an HNSW index is the next step.
+### The HNSW index does not yet pay for itself
 
-Run `cargo run --example vectors` to see it.
+An HNSW graph is implemented and correct — recall against brute force is
+1.000 on uniform data, 0.917 on clustered, and 1.000 for filtered search
+even when only 5% of rows match. It is used for bounded queries on large
+tables, and `tests/vectors.rs` checks that indexed results match the exact
+scan they replace.
+
+It is not faster. Measured at 20,000 rows of 32 dimensions:
+
+| | |
+|---|---|
+| HNSW search alone | 0.157 ms |
+| brute force in memory | 0.268 ms |
+| reading every row from the tree | 1.82 ms |
+
+The graph beats brute force, but both run after the rows are read, and
+that read costs twelve times the search. Optimising 0.157 ms out of 1.82 ms
+buys nothing, and at 5,000 rows an indexed query measured *slower* because
+building the graph is not free.
+
+The fix is storing vectors separately from rows, so a query reads only the
+candidates it needs — a storage change, not an index one. Recorded here
+rather than presented as a win.
+
+Run `cargo run --example vectors` to see the feature,
+`cargo run --release --example hnsw_speed` to see the numbers.
 
 ## Multi-tenancy
 
@@ -154,7 +177,7 @@ and the write path still decodes and re-encodes a full node per insert.
 ## Testing
 
 ```sh
-cargo test                                    # 313 tests
+cargo test                                    # 330 tests
 cargo clippy --all-targets -- -D warnings
 cargo +nightly fuzz run node_decode -- -max_total_time=60
 cargo bench

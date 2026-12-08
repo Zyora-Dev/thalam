@@ -116,7 +116,10 @@ fn main() -> thalam::Result<()> {
             &mut globex,
             &format!("SELECT title FROM docs ORDER BY embedding <-> {query} LIMIT 1"),
         ) {
-            Ok(out) => println!("\nglobex searched acme's vectors: {} rows (BAD)", out.rows().len()),
+            Ok(out) => println!(
+                "\nglobex searched acme's vectors: {} rows (BAD)",
+                out.rows().len()
+            ),
             Err(_) => println!("\nglobex searching acme's vectors: cannot decrypt (correct)"),
         }
     }
