@@ -432,6 +432,19 @@ impl Db {
         self.pager.alloc_page()
     }
 
+    /// Return a page to the free list.
+    ///
+    /// Unlike [`Db::write_page`] this takes effect immediately rather than
+    /// waiting for a commit: the free list lives in the file header, which
+    /// the WAL does not cover. A crash between freeing and committing
+    /// therefore leaks the page rather than corrupting anything — the
+    /// conservative direction to fail in.
+    pub fn free_page(&mut self, page_id: u32) -> Result<()> {
+        self.pending.remove(&page_id);
+        self.uncommitted.retain(|id| *id != page_id);
+        self.pager.free_page(page_id)
+    }
+
     /// Write a page. The change lives in the log until [`Db::commit`].
     pub fn write_page(&mut self, page_id: u32, page_type: PageType, body: &[u8]) -> Result<()> {
         if let Some(scope) = &self.scope {

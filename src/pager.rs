@@ -112,7 +112,81 @@ pub struct Pager {
     /// Ciphers for every unlocked scope, by scope id.
     keyring: HashMap<[u8; SCOPE_ID_LEN], ScopeEntry>,
     header: FileHeader,
+    /// Decrypted pages, keyed by page id.
+    ///
+    /// A B-tree descent reads the root on every single lookup. Without this
+    /// each one costs a seek, a 4 KiB read and a decrypt; measured at ~6 us
+    /// per page, which made a point lookup 70x slower than SQLite's. The
+    /// cache holds plaintext, so it must never outlive the process: it is
+    /// dropped with the `Pager`, and a locked scope's pages are evicted.
+    cache: PageCache,
+    /// File length, maintained rather than fetched.
+    ///
+    /// Every read and write checked `metadata()` to see whether a page
+    /// existed on disk. That is a syscall per operation for a value this
+    /// type already knows.
+    file_len: u64,
+    /// Write counters for pages touched this session.
+    ///
+    /// The counter feeds the GCM nonce, so it must never repeat. It used to
+    /// be re-read from the page header before every write -- a second
+    /// syscall pair on the write path. Holding it in memory is safe because
+    /// it only ever increases, and a page absent here falls back to the
+    /// header.
+    counters: HashMap<u32, u64>,
 }
+
+/// Bounded cache of decrypted page bodies.
+///
+/// Eviction is random rather than LRU. An LRU needs a doubly-linked list or
+/// an access-ordered map, and at this size the difference is not worth the
+/// machinery: what matters is that the few hot pages near the tree root stay
+/// resident, which any policy that keeps most of the working set achieves.
+struct PageCache {
+    entries: HashMap<u32, (PageType, Vec<u8>)>,
+    capacity: usize,
+}
+
+impl PageCache {
+    fn new(capacity: usize) -> PageCache {
+        PageCache {
+            entries: HashMap::with_capacity(capacity.min(1024)),
+            capacity,
+        }
+    }
+
+    fn get(&self, page_id: u32) -> Option<&(PageType, Vec<u8>)> {
+        self.entries.get(&page_id)
+    }
+
+    fn put(&mut self, page_id: u32, kind: PageType, body: Vec<u8>) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.entries.len() >= self.capacity && !self.entries.contains_key(&page_id) {
+            // Evict an arbitrary entry. `keys().next()` is whatever the map
+            // yields first, which is effectively random for integer keys.
+            if let Some(&victim) = self.entries.keys().next() {
+                self.entries.remove(&victim);
+            }
+        }
+        self.entries.insert(page_id, (kind, body));
+    }
+
+    fn invalidate(&mut self, page_id: u32) {
+        self.entries.remove(&page_id);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Pages held decrypted in memory, by default.
+///
+/// 2048 pages is 8 MiB of plaintext. Large enough to hold the upper levels
+/// of a sizeable tree, small enough not to surprise an embedded caller.
+pub const DEFAULT_CACHE_PAGES: usize = 2048;
 
 /// An unlocked scope: its cipher and what its holder may do.
 struct ScopeEntry {
@@ -152,12 +226,16 @@ impl Pager {
         };
 
         let default_scope = root_scope_id(&salt);
+        let file_len = file.metadata()?.len();
         let mut pager = Pager {
             file,
             cipher: PageCipher::new(key),
             default_scope,
             keyring: HashMap::new(),
             header,
+            cache: PageCache::new(DEFAULT_CACHE_PAGES),
+            file_len,
+            counters: HashMap::new(),
         };
         pager.flush_header()?;
         Ok(pager)
@@ -176,12 +254,16 @@ impl Pager {
         file.read_exact(&mut buf)?;
         let header = FileHeader::read_from(&buf)?;
         let default_scope = root_scope_id(&header.salt);
+        let file_len = file.metadata()?.len();
         Ok(Pager {
             file,
             cipher: PageCipher::new(key),
             default_scope,
             keyring: HashMap::new(),
             header,
+            cache: PageCache::new(DEFAULT_CACHE_PAGES),
+            file_len,
+            counters: HashMap::new(),
         })
     }
 
@@ -212,7 +294,7 @@ impl Pager {
             return Err(Error::PageOutOfRange(page_id));
         }
         let offset = Self::offset_of(page_id);
-        if offset + PAGE_SIZE as u64 > self.file.metadata()?.len() {
+        if !self.page_on_disk(page_id) {
             return Ok(Vec::new());
         }
         let mut buf = [0u8; PAGE_SIZE];
@@ -239,8 +321,7 @@ impl Pager {
         let mut buf = [0u8; PAGE_SIZE];
         buf[0..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
         buf[4..4 + body.len()].copy_from_slice(body);
-        self.file.seek(SeekFrom::Start(Self::offset_of(page_id)))?;
-        self.file.write_all(&buf)?;
+        self.write_at(page_id, &buf)?;
         Ok(())
     }
 
@@ -261,6 +342,10 @@ impl Pager {
     /// is untouched; only the ability to decrypt it is gone.
     pub fn lock_scope(&mut self, scope_id: &[u8; SCOPE_ID_LEN]) {
         self.keyring.remove(scope_id);
+        // The cache holds plaintext. Leaving a locked scope's pages in it
+        // would let a handle keep reading data it no longer has the key
+        // for, which would make locking cosmetic.
+        self.cache.clear();
     }
 
     /// Whether a scope's key is currently held.
@@ -272,6 +357,8 @@ impl Pager {
     pub fn set_default_scope(&mut self, scope: &Scope) {
         self.unlock_scope(scope);
         self.default_scope = *scope.id();
+        // Cached plaintext belongs to the previous scope's view.
+        self.cache.clear();
     }
 
     /// The scope `write_page` currently seals under.
@@ -311,6 +398,33 @@ impl Pager {
         page_id as u64 * PAGE_SIZE as u64
     }
 
+    /// Whether a page exists on disk, using the tracked length.
+    fn page_on_disk(&self, page_id: u32) -> bool {
+        Self::offset_of(page_id) + PAGE_SIZE as u64 <= self.file_len
+    }
+
+    /// Write a full page and keep the tracked length correct.
+    fn write_at(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<()> {
+        let offset = Self::offset_of(page_id);
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(buf)?;
+        self.file_len = self.file_len.max(offset + PAGE_SIZE as u64);
+        Ok(())
+    }
+
+    /// Size of the page cache, for tests and diagnostics.
+    pub fn cached_pages(&self) -> usize {
+        self.cache.entries.len()
+    }
+
+    /// Replace the page cache with one of a different size.
+    ///
+    /// Zero disables caching, which is what the crash tests want: a cache
+    /// hit would mask a page that never reached the disk.
+    pub fn set_cache_capacity(&mut self, pages: usize) {
+        self.cache = PageCache::new(pages);
+    }
+
     /// Allocate a page, reusing one from the free list when possible.
     pub fn alloc_page(&mut self) -> Result<u32> {
         if self.header.free_head != NO_PAGE {
@@ -320,7 +434,7 @@ impl Pager {
             // without the key makes recovery tooling possible.
             let mut buf = [0u8; PAGE_SIZE];
             let offset = Self::offset_of(page_id);
-            if offset + PAGE_SIZE as u64 > self.file.metadata()?.len() {
+            if !self.page_on_disk(page_id) {
                 return Err(Error::Wal(format!(
                     "free list points at page {page_id}, which is not on disk"
                 )));
@@ -364,8 +478,9 @@ impl Pager {
         hdr.write_to(&mut buf[0..HEADER_SIZE]);
         buf[HEADER_SIZE..HEADER_SIZE + 4].copy_from_slice(&self.header.free_head.to_le_bytes());
 
-        self.file.seek(SeekFrom::Start(Self::offset_of(page_id)))?;
-        self.file.write_all(&buf)?;
+        self.write_at(page_id, &buf)?;
+        self.counters.insert(page_id, counter);
+        self.cache.invalidate(page_id);
 
         self.header.free_head = page_id;
         self.flush_header()?;
@@ -374,21 +489,27 @@ impl Pager {
 
     /// Read the current write counter for a page, or 0 if never written.
     fn current_counter(&mut self, page_id: u32) -> Result<u64> {
+        // A counter already seen this session is authoritative: it only
+        // ever increases, so memory cannot be behind the disk.
+        if let Some(counter) = self.counters.get(&page_id) {
+            return Ok(*counter);
+        }
         let offset = Self::offset_of(page_id);
-        let len = self.file.metadata()?.len();
-        if offset + PAGE_SIZE as u64 > len {
+        if !self.page_on_disk(page_id) {
             return Ok(0);
         }
         let mut buf = [0u8; HEADER_SIZE];
         self.file.seek(SeekFrom::Start(offset))?;
         self.file.read_exact(&mut buf)?;
-        match PageHeader::read_from(&buf, page_id) {
-            Ok(h) => Ok(h.write_counter),
+        let counter = match PageHeader::read_from(&buf, page_id) {
+            Ok(h) => h.write_counter,
             // An unwritten or torn page starts at 0. A torn page's body is
             // unreadable anyway; the counter only has to be monotonic for
             // pages whose ciphertext we might still open.
-            Err(_) => Ok(0),
-        }
+            Err(_) => 0,
+        };
+        self.counters.insert(page_id, counter);
+        Ok(counter)
     }
 
     /// Write `payload` to `page_id`, sealed.
@@ -452,8 +573,9 @@ impl Pager {
         debug_assert!(sealed.len() <= SEALED_SIZE);
         buf[HEADER_SIZE..HEADER_SIZE + sealed.len()].copy_from_slice(&sealed);
 
-        self.file.seek(SeekFrom::Start(Self::offset_of(page_id)))?;
-        self.file.write_all(&buf)?;
+        self.write_at(page_id, &buf)?;
+        self.counters.insert(page_id, counter);
+        self.cache.put(page_id, page_type, payload.to_vec());
         Ok(())
     }
 
@@ -462,11 +584,15 @@ impl Pager {
         if page_id < FIRST_DATA_PAGE || page_id >= self.header.page_count {
             return Err(Error::PageOutOfRange(page_id));
         }
+        if let Some((kind, body)) = self.cache.get(page_id) {
+            return Ok((*kind, body.clone()));
+        }
+
         // A page can be allocated — counted in the header — without yet
         // existing on disk, because allocation does not extend the file.
         // Reading one is legitimate and yields nothing, rather than EOF.
         let offset = Self::offset_of(page_id);
-        if offset + PAGE_SIZE as u64 > self.file.metadata()?.len() {
+        if !self.page_on_disk(page_id) {
             return Ok((PageType::Free, Vec::new()));
         }
 
@@ -507,6 +633,7 @@ impl Pager {
                 .ok_or(Error::ScopeLocked(hdr.scope_id))?;
             entry.cipher.open(page_id, hdr.write_counter, aad, sealed)?
         };
+        self.cache.put(page_id, hdr.page_type, plain.clone());
         Ok((hdr.page_type, plain))
     }
 

@@ -101,7 +101,10 @@ fn main() -> thalam::Result<()> {
         let mut globex = db.open_scope("globex", b"globex secret")?;
         let mut sql = Sql::open(acme_root);
         match sql.execute(&mut globex, "SELECT * FROM employees") {
-            Ok(out) => println!("\nglobex read acme's table: {} rows (BAD)", out.rows().len()),
+            Ok(out) => println!(
+                "\nglobex read acme's table: {} rows (BAD)",
+                out.rows().len()
+            ),
             Err(_) => println!("\nglobex reading acme's table: cannot decrypt (correct)"),
         }
     }
@@ -109,9 +112,7 @@ fn main() -> thalam::Result<()> {
     // And nothing is in the clear on disk.
     let raw = std::fs::read(&path)?;
     for needle in [&b"Rajesh"[..], b"acme.in", b"employees", b"salary"] {
-        let found = raw
-            .windows(needle.len())
-            .any(|w| w == needle);
+        let found = raw.windows(needle.len()).any(|w| w == needle);
         println!(
             "plaintext {:<12} on disk: {found}",
             String::from_utf8_lossy(needle)
