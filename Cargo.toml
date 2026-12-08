@@ -1,0 +1,25 @@
+[package]
+name = "thalam"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.75"
+description = "Lightweight embedded SQL database, encrypted by default"
+license = "Apache-2.0"
+repository = "https://github.com/Zyora-Dev/thalam"
+keywords = ["database", "embedded", "sql", "encryption"]
+categories = ["database-implementations"]
+
+[dependencies]
+aes-gcm = "0.10.3"
+argon2 = "0.5.3"
+zeroize = { version = "1.8.1", features = ["derive"] }
+rand = "0.8.5"
+crc32fast = "1.4.2"
+thiserror = "1.0.69"
+
+[dev-dependencies]
+tempfile = "3.14.0"
+
+[profile.release]
+opt-level = 3
+lto = true

@@ -1,0 +1,52 @@
+use std::io;
+use thiserror::Error;
+
+/// Errors returned by the Thalam storage engine.
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("io: {0}")]
+    Io(#[from] io::Error),
+
+    /// The file does not begin with the Thalam magic bytes.
+    #[error("not a thalam database file")]
+    BadMagic,
+
+    /// The on-disk format version is newer than this build understands.
+    #[error("unsupported format version {found} (this build supports {supported})")]
+    UnsupportedVersion { found: u16, supported: u16 },
+
+    /// Page size in the file header is not one we support.
+    #[error("unsupported page size {0}")]
+    UnsupportedPageSize(u32),
+
+    /// Ciphertext failed GCM authentication, or the header checksum did not
+    /// match. Either the key is wrong or the page has been altered.
+    ///
+    /// Deliberately does not distinguish the two: telling an attacker which
+    /// of "wrong key" and "tampered page" occurred is a free oracle.
+    #[error("page {0} failed authentication (wrong key or corrupt page)")]
+    Decrypt(u32),
+
+    /// A page's header did not survive the CRC check.
+    #[error("page {0} header checksum mismatch")]
+    Checksum(u32),
+
+    /// Read of a page beyond the end of the file.
+    #[error("page {0} is out of range")]
+    PageOutOfRange(u32),
+
+    /// Payload handed to write_page exceeds the usable page body.
+    #[error("payload is {len} bytes, maximum is {max}")]
+    PayloadTooLarge { len: usize, max: usize },
+
+    /// The per-page write counter is about to wrap. Continuing would reuse a
+    /// GCM nonce, so we refuse instead.
+    #[error("page {0} write counter exhausted; re-key required")]
+    CounterExhausted(u32),
+
+    /// Key material was not supplied or could not be read.
+    #[error("key error: {0}")]
+    Key(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
