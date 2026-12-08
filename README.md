@@ -26,8 +26,8 @@ had those years.
 | JOINs, aggregates, GROUP BY | ⬜ |
 | Vector index (`VECTOR(n)` + HNSW) | ⬜ addon, opt-in |
 
-**247 tests**, clippy clean under `-D warnings`, fuzzed with libFuzzer and
-AddressSanitizer.
+**266 tests**, clippy clean under `-D warnings`, fuzzed with libFuzzer and
+AddressSanitizer, and differentially tested against SQLite.
 
 ## Why
 
@@ -130,10 +130,23 @@ integer autoincrement.
 that silently returns wrong answers for a feature it does not have is worse
 than one that refuses.
 
-One deliberate simplification: `NULL` comparisons evaluate to false rather
-than propagating three-valued logic. `WHERE x = NULL` matches nothing, as in
-standard SQL, but `NOT (x = NULL)` matches everything, which standard SQL
-would not.
+`NULL` follows SQL's three-valued logic: a comparison against NULL is
+*unknown*, not false, and `NOT unknown` stays unknown. Only a definite true
+selects a row. Use `IS NULL` to test for NULL — `= NULL` is unknown for
+every row, in Thalam as in standard SQL.
+
+### Bugs differential testing found
+
+Both on the first run, and neither would have been caught by a test written
+against the implementation's own assumptions:
+
+- **`i64::MIN` was corrupted by parsing.** `-9223372036854775808` came back
+  as `-9223372036854776000`. The digits alone overflow `i64`, so the literal
+  parser fell through to `f64` and lost precision.
+- **`NOT` over a NULL comparison was wrong.** Comparisons against NULL
+  collapsed to false, so `NOT (score > 50)` matched rows where score was
+  NULL. Thalam returned 85 rows where SQLite returned 66. Fixed by
+  implementing three-valued logic properly.
 
 ## How data is stored
 
@@ -379,6 +392,12 @@ that integer key encoding preserves numeric order.
 place bytes from outside become structure inside: the node decoder, the
 zero-copy reader, row and catalog decoding, arbitrary SQL, and a tampered
 database file. See [fuzz/README.md](fuzz/README.md).
+
+**Differential tests** (`tests/differential.rs`) run the same SQL against
+Thalam and SQLite and compare the rows. This is the only way to check SQL
+*semantics* honestly: a hand-written test asserts what its author believed
+`WHERE age > 30` should return, and the author wrote the implementation
+too. It found two real bugs on its first run — see below.
 
 Last run: ~7.3 million executions across six targets, zero crashes. That is
 minutes of fuzzing, not the days a real campaign needs — it establishes

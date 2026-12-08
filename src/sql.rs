@@ -699,31 +699,96 @@ impl Sql {
 
 // ---- expression evaluation ----
 
+/// Three-valued logic, as SQL requires.
+///
+/// A comparison against NULL is neither true nor false but *unknown*, and
+/// the distinction is observable: `NOT (score > 50)` must not match rows
+/// where score is NULL, because `NOT unknown` is unknown, not true.
+/// Collapsing unknown to false at the comparison and negating it later
+/// produces exactly that bug, which differential testing against SQLite
+/// caught -- it returned 85 rows where SQLite returned 66.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
+impl Truth {
+    fn of(b: bool) -> Truth {
+        if b {
+            Truth::True
+        } else {
+            Truth::False
+        }
+    }
+
+    /// Only a definite true selects a row.
+    fn is_true(self) -> bool {
+        self == Truth::True
+    }
+
+    fn not(self) -> Truth {
+        match self {
+            Truth::True => Truth::False,
+            Truth::False => Truth::True,
+            Truth::Unknown => Truth::Unknown,
+        }
+    }
+
+    fn and(self, other: Truth) -> Truth {
+        match (self, other) {
+            // False dominates: no value for an unknown side could make
+            // `false AND unknown` true.
+            (Truth::False, _) | (_, Truth::False) => Truth::False,
+            (Truth::Unknown, _) | (_, Truth::Unknown) => Truth::Unknown,
+            _ => Truth::True,
+        }
+    }
+
+    fn or(self, other: Truth) -> Truth {
+        match (self, other) {
+            // True dominates, by the same argument.
+            (Truth::True, _) | (_, Truth::True) => Truth::True,
+            (Truth::Unknown, _) | (_, Truth::Unknown) => Truth::Unknown,
+            _ => Truth::False,
+        }
+    }
+}
+
 /// Evaluate a WHERE predicate against a row.
 ///
-/// NULL comparisons yield false rather than propagating three-valued logic.
-/// That is a simplification, and a documented one: `WHERE x = NULL` matches
-/// nothing here, as it does in standard SQL, but `NOT (x = NULL)` matches
-/// everything, which standard SQL would not.
+/// A row is selected only when the predicate is definitely true; unknown
+/// does not select. See [`Truth`].
 fn evaluate(expr: &Expr, table: &TableDef, row: &[Value]) -> Result<bool> {
+    Ok(evaluate_truth(expr, table, row)?.is_true())
+}
+
+fn evaluate_truth(expr: &Expr, table: &TableDef, row: &[Value]) -> Result<Truth> {
     match expr {
         Expr::BinaryOp { left, op, right } => match op {
-            BinaryOperator::And => Ok(evaluate(left, table, row)? && evaluate(right, table, row)?),
-            BinaryOperator::Or => Ok(evaluate(left, table, row)? || evaluate(right, table, row)?),
+            BinaryOperator::And => {
+                Ok(evaluate_truth(left, table, row)?.and(evaluate_truth(right, table, row)?))
+            }
+            BinaryOperator::Or => {
+                Ok(evaluate_truth(left, table, row)?.or(evaluate_truth(right, table, row)?))
+            }
             _ => {
                 let l = resolve(left, table, row)?;
                 let r = resolve(right, table, row)?;
                 compare(&l, op, &r)
             }
         },
-        Expr::Nested(inner) => evaluate(inner, table, row),
+        Expr::Nested(inner) => evaluate_truth(inner, table, row),
         Expr::UnaryOp {
             op: sqlparser::ast::UnaryOperator::Not,
             expr,
-        } => Ok(!evaluate(expr, table, row)?),
-        Expr::IsNull(inner) => Ok(resolve(inner, table, row)?.is_null()),
-        Expr::IsNotNull(inner) => Ok(!resolve(inner, table, row)?.is_null()),
-        Expr::Value(SqlValue::Boolean(b)) => Ok(*b),
+        } => Ok(evaluate_truth(expr, table, row)?.not()),
+        // IS NULL is always definite, which is why it is the way to test
+        // for NULL rather than `= NULL`.
+        Expr::IsNull(inner) => Ok(Truth::of(resolve(inner, table, row)?.is_null())),
+        Expr::IsNotNull(inner) => Ok(Truth::of(!resolve(inner, table, row)?.is_null())),
+        Expr::Value(SqlValue::Boolean(b)) => Ok(Truth::of(*b)),
         other => Err(Error::Sql(format!("unsupported WHERE expression: {other}"))),
     }
 }
@@ -750,12 +815,12 @@ fn resolve(expr: &Expr, table: &TableDef, row: &[Value]) -> Result<Value> {
     }
 }
 
-fn compare(left: &Value, op: &BinaryOperator, right: &Value) -> Result<bool> {
+fn compare(left: &Value, op: &BinaryOperator, right: &Value) -> Result<Truth> {
     use std::cmp::Ordering;
 
     if left.is_null() || right.is_null() {
-        // See `evaluate`: NULL comparisons are false, not unknown.
-        return Ok(false);
+        // Unknown, not false: the difference is visible under NOT.
+        return Ok(Truth::Unknown);
     }
 
     let ordering = match (left, right) {
@@ -772,12 +837,13 @@ fn compare(left: &Value, op: &BinaryOperator, right: &Value) -> Result<bool> {
             )))
         }
     };
-    // NaN: no ordering, so every comparison against it is false.
+    // NaN has no ordering, so comparisons against it are definitely false
+    // rather than unknown, matching IEEE semantics.
     let Some(ordering) = ordering else {
-        return Ok(false);
+        return Ok(Truth::False);
     };
 
-    Ok(match op {
+    Ok(Truth::of(match op {
         BinaryOperator::Eq => ordering == Ordering::Equal,
         BinaryOperator::NotEq => ordering != Ordering::Equal,
         BinaryOperator::Lt => ordering == Ordering::Less,
@@ -785,7 +851,7 @@ fn compare(left: &Value, op: &BinaryOperator, right: &Value) -> Result<bool> {
         BinaryOperator::Gt => ordering == Ordering::Greater,
         BinaryOperator::GtEq => ordering != Ordering::Less,
         other => return Err(Error::Sql(format!("unsupported operator: {other}"))),
-    })
+    }))
 }
 
 // ---- parsing helpers ----
@@ -812,11 +878,25 @@ fn literal(expr: &Expr) -> Result<Value> {
         Expr::UnaryOp {
             op: sqlparser::ast::UnaryOperator::Minus,
             expr,
-        } => match literal(expr)? {
-            Value::Integer(i) => Ok(Value::Integer(-i)),
-            Value::Real(f) => Ok(Value::Real(-f)),
-            other => Err(Error::Sql(format!("cannot negate {other}"))),
-        },
+        } => {
+            // i64::MIN has no positive counterpart, so parsing the digits
+            // alone overflows i64 and falls through to f64, which rounds:
+            // -9223372036854775808 became -9223372036854776000. Parse the
+            // negated text instead.
+            if let Expr::Value(SqlValue::Number(digits, _)) = expr.as_ref() {
+                if let Ok(i) = format!("-{digits}").parse::<i64>() {
+                    return Ok(Value::Integer(i));
+                }
+            }
+            match literal(expr)? {
+                Value::Integer(i) => Ok(Value::Integer(
+                    i.checked_neg()
+                        .ok_or_else(|| Error::Sql(format!("cannot negate {i}")))?,
+                )),
+                Value::Real(f) => Ok(Value::Real(-f)),
+                other => Err(Error::Sql(format!("cannot negate {other}"))),
+            }
+        }
         Expr::Nested(inner) => literal(inner),
         other => Err(Error::Sql(format!("expected a literal, found: {other}"))),
     }

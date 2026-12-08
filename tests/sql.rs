@@ -730,3 +730,106 @@ fn many_rows() {
         .unwrap();
     assert_eq!(filtered.rows().len(), 25);
 }
+
+/// Regression: `-9223372036854775808` parsed as a float and came back as
+/// -9223372036854776000. The digits alone overflow i64, so the literal
+/// parser fell through to f64 and lost precision.
+#[test]
+fn i64_min_survives_parsing() {
+    let (_d, mut db, mut sql) = fresh();
+    sql.execute(
+        &mut db,
+        "CREATE TABLE edge (id INTEGER PRIMARY KEY, label TEXT NOT NULL)",
+    )
+    .unwrap();
+
+    for (id, label) in [
+        (i64::MIN, "min"),
+        (i64::MIN + 1, "min+1"),
+        (-1, "neg one"),
+        (0, "zero"),
+        (i64::MAX, "max"),
+    ] {
+        sql.execute(
+            &mut db,
+            &format!("INSERT INTO edge (id, label) VALUES ({id}, '{label}')"),
+        )
+        .unwrap();
+    }
+
+    let out = sql
+        .execute(
+            &mut db,
+            "SELECT label FROM edge WHERE id = -9223372036854775808",
+        )
+        .unwrap();
+    assert_eq!(out.rows().len(), 1, "i64::MIN did not round-trip");
+    assert_eq!(out.rows()[0][0], Value::Text("min".into()));
+
+    // And ordering across the whole range stays numeric.
+    let all = sql.execute(&mut db, "SELECT id FROM edge").unwrap();
+    let ids: Vec<i64> = all
+        .rows()
+        .iter()
+        .map(|r| match r[0] {
+            Value::Integer(i) => i,
+            _ => panic!("expected integer"),
+        })
+        .collect();
+    assert_eq!(ids, vec![i64::MIN, i64::MIN + 1, -1, 0, i64::MAX]);
+}
+
+/// Regression: NULL comparisons collapsed to false, so `NOT (x > n)`
+/// matched rows where x was NULL. SQL requires three-valued logic — the
+/// comparison is *unknown*, and `NOT unknown` is unknown, which does not
+/// select. Found by differential testing against SQLite.
+#[test]
+fn null_comparisons_use_three_valued_logic() {
+    let (_d, mut db, mut sql) = fresh();
+    users(&mut db, &mut sql);
+
+    sql.execute(
+        &mut db,
+        "INSERT INTO users (id, name, age) VALUES (1, 'has age', 30)",
+    )
+    .unwrap();
+    sql.execute(&mut db, "INSERT INTO users (id, name) VALUES (2, 'no age')")
+        .unwrap();
+
+    // The row with a NULL age must not appear in any of these.
+    for predicate in [
+        "age > 50",
+        "NOT (age > 50)",
+        "age = 30",
+        "NOT (age = 30)",
+        "age != 30",
+        "NOT (age != 30)",
+    ] {
+        let out = sql
+            .execute(&mut db, &format!("SELECT id FROM users WHERE {predicate}"))
+            .unwrap();
+        assert!(
+            !out.rows().iter().any(|r| r[0] == Value::Integer(2)),
+            "NULL row selected by `{predicate}`"
+        );
+    }
+
+    // IS NULL is definite, so it is the way to find them.
+    let nulls = sql
+        .execute(&mut db, "SELECT id FROM users WHERE age IS NULL")
+        .unwrap();
+    assert_eq!(nulls.rows().len(), 1);
+    assert_eq!(nulls.rows()[0][0], Value::Integer(2));
+
+    // AND/OR propagate unknown correctly: false AND unknown is false, and
+    // true OR unknown is true.
+    let and_false = sql
+        .execute(&mut db, "SELECT id FROM users WHERE id = 99 AND age > 10")
+        .unwrap();
+    assert_eq!(and_false.rows().len(), 0);
+
+    let or_true = sql
+        .execute(&mut db, "SELECT id FROM users WHERE id = 2 OR age > 10")
+        .unwrap();
+    assert_eq!(or_true.rows().len(), 2, "true OR unknown must be true");
+}
