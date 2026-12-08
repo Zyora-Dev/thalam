@@ -21,11 +21,12 @@ had those years.
 | Scopes — per-tenant keys, cryptographic isolation | ✅ done |
 | Independent scope keys — no master opens everything | ✅ done |
 | B+tree — ordered keys, splits, range and prefix scans | ✅ done |
+| SQL — CREATE / INSERT / SELECT / UPDATE / DELETE | ✅ done |
 | Node rebalancing on delete | ⬜ |
-| SQL (parse → plan → execute) | ⬜ next |
+| JOINs, aggregates, GROUP BY | ⬜ |
 | Vector index (`VECTOR(n)` + HNSW) | ⬜ addon, opt-in |
 
-**161 tests**, clippy clean under `-D warnings`.
+**206 tests**, clippy clean under `-D warnings`.
 
 ## Why
 
@@ -81,6 +82,57 @@ let mut db = Db::open_with_passphrase("app.db", b"a passphrase")?;
 
 Keys come from a passphrase (Argon2id, salt stored in the file header),
 from raw bytes, or from an environment variable holding 64 hex characters.
+
+## SQL
+
+```rust
+let mut sql = Sql::create(&mut db)?;
+
+sql.execute(&mut db, "CREATE TABLE employees (
+    id     INTEGER PRIMARY KEY,
+    name   TEXT NOT NULL,
+    email  TEXT UNIQUE,
+    salary INTEGER
+)")?;
+
+sql.execute(&mut db, "INSERT INTO employees (name, email, salary)
+                      VALUES ('Priya Sharma', 'priya@acme.in', 1450000)")?;
+
+let out = sql.execute(&mut db, "SELECT name, salary FROM employees
+                                WHERE salary > 1000000")?;
+```
+
+Run `cargo run --example sql` for a working session across two tenants.
+
+**How a statement reaches storage:**
+
+| SQL | Storage operation |
+|---|---|
+| `CREATE TABLE` | one catalog write under `schema:` |
+| `INSERT` | one row write, plus one per indexed column |
+| `WHERE pk = …` | point lookup |
+| `WHERE unique_col = …` | index lookup, then row fetch |
+| `WHERE other = …` | prefix scan over the table, then filter |
+| `UPDATE` / `DELETE` | the matching plan, then writes |
+
+The planner makes exactly one decision — key lookup, index, or scan — and
+everything else is a filter applied to the result. No statistics, no cost
+model: with one index per unique column the predicate determines the choice.
+
+Supported: `CREATE TABLE`, `DROP TABLE`, `INSERT`, `SELECT` with
+`WHERE`/`LIMIT`/aliases, `UPDATE`, `DELETE`, `AND`/`OR`/`NOT`,
+`IS NULL`, comparison operators, `NOT NULL`, `PRIMARY KEY`, `UNIQUE`,
+integer autoincrement.
+
+**Not supported, and rejected with an error rather than ignored:** JOINs,
+`GROUP BY`, aggregates, subqueries, `ORDER BY`, `ALTER TABLE`. A database
+that silently returns wrong answers for a feature it does not have is worse
+than one that refuses.
+
+One deliberate simplification: `NULL` comparisons evaluate to false rather
+than propagating three-valued logic. `WHERE x = NULL` matches nothing, as in
+standard SQL, but `NOT (x = NULL)` matches everything, which standard SQL
+would not.
 
 ## How data is stored
 
@@ -333,6 +385,10 @@ failures rather than loud ones:
 - `the_database_key_alone_cannot_open_a_scope` — no backdoor via the file key
 - `identical_secrets_still_produce_independent_scopes` — two tenants sharing
   a passphrase stay isolated
+- `joins_are_rejected_not_silently_ignored` — a regression test for a bug
+  where a JOIN parsed as one FROM item and returned the left table's rows
+- `sql_respects_scope_isolation` — SQL inherits tenant isolation from the
+  handle it runs on
 - `page_swap_is_detected`, `tampered_header_is_detected`
 
 ## License

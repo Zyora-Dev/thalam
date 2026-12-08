@@ -18,6 +18,7 @@ zeroize = { version = "1.8.1", features = ["derive"] }
 rand = "0.8.5"
 crc32fast = "1.4.2"
 thiserror = "1.0.69"
+sqlparser = "0.52.0"
 
 [dev-dependencies]
 tempfile = "3.14.0"

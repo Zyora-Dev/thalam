@@ -67,6 +67,7 @@
 #![warn(missing_debug_implementations)]
 
 pub mod btree;
+pub mod catalog;
 pub mod crypto;
 pub mod db;
 pub mod error;
@@ -75,6 +76,8 @@ pub mod node;
 pub mod page;
 pub mod pager;
 pub mod scope;
+pub mod sql;
+pub mod value;
 pub mod wal;
 
 pub use btree::{BTree, TreeStats};
@@ -85,4 +88,6 @@ pub use keyring::KdfCost;
 pub use page::{PageType, MAX_PAYLOAD, PAGE_SIZE};
 pub use pager::{random_salt, Pager};
 pub use scope::{Capability, Scope};
+pub use sql::{Outcome, Sql};
+pub use value::{DataType, Value};
 pub use wal::{Record, RecordKind, Wal};

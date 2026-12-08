@@ -90,6 +90,11 @@ pub enum Error {
     #[error("node is {len} bytes, maximum is {max}")]
     NodeTooLarge { len: usize, max: usize },
 
+    /// A SQL statement was invalid, unsupported, or referred to something
+    /// that does not exist.
+    #[error("sql: {0}")]
+    Sql(String),
+
     /// Structurally invalid data that passed authentication.
     #[error("corrupt: {0}")]
     Corrupt(String),
