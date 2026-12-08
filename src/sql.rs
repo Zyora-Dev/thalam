@@ -107,6 +107,23 @@ impl Sql {
         }
     }
 
+    /// Open the database's SQL session, creating the catalog on first use.
+    ///
+    /// The root page is recorded in the file header, so this works on a
+    /// database the caller has never seen before -- which is what a CLI,
+    /// or any tool that is handed a path, actually needs.
+    pub fn open_or_create(db: &mut Db) -> Result<Sql> {
+        let root = db.sql_root();
+        if root != 0 {
+            return Ok(Sql::open(root));
+        }
+        let sql = Sql::create(db)?;
+        db.set_sql_root(sql.root())?;
+        db.commit()?;
+        db.checkpoint()?;
+        Ok(sql)
+    }
+
     /// The tree's root page, to reopen this session later.
     pub fn root(&self) -> u32 {
         self.tree.root()
@@ -421,6 +438,21 @@ impl Sql {
         }
         if select.having.is_some() {
             return Err(Error::Sql("HAVING is not supported".into()));
+        }
+
+        // ORDER BY parses into the Query rather than the Select, so a
+        // check on the Select alone would let it through and return
+        // primary-key order as though it had been applied.
+        if q.order_by.is_some() {
+            return Err(Error::Sql(
+                "ORDER BY is not supported: rows come back in primary key order".into(),
+            ));
+        }
+        if q.offset.is_some() {
+            return Err(Error::Sql("OFFSET is not supported".into()));
+        }
+        if select.distinct.is_some() {
+            return Err(Error::Sql("DISTINCT is not supported".into()));
         }
 
         let name = table_from(&select.from[0].relation)?;

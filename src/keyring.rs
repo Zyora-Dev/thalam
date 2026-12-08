@@ -37,6 +37,7 @@
 //!       84     1  capability_hint  advisory only; see below
 //!       85     1  kdf_cost         Argon2id parameters used
 //!       86     2  reserved
+//!       88     4  sql_root         this scope's catalog tree
 //! ```
 //!
 //! Entry size is fixed at 88 bytes, so a 4 KiB keyring page holds 45 scopes
@@ -117,7 +118,7 @@ impl KdfCost {
 }
 
 /// Bytes one keyring entry occupies.
-pub const ENTRY_SIZE: usize = 88;
+pub const ENTRY_SIZE: usize = 92;
 
 /// Length of a wrapped DEK: the key plus its GCM tag.
 const WRAPPED_LEN: usize = 32 + TAG_LEN;
@@ -132,6 +133,11 @@ pub struct KeyringEntry {
     pub capability_hint: Capability,
     /// KDF cost this entry was wrapped with, so it can be unwrapped later.
     pub kdf_cost: KdfCost,
+    /// Root page of this scope's SQL catalog, or 0 if it has none.
+    ///
+    /// Each scope needs its own catalog: the file header's root is sealed
+    /// under the root scope's key, so a tenant handle cannot decrypt it.
+    pub sql_root: u32,
 }
 
 impl std::fmt::Debug for KeyringEntry {
@@ -230,6 +236,7 @@ impl KeyringEntry {
                 wrapped_dek,
                 capability_hint: capability,
                 kdf_cost,
+                sql_root: 0,
             },
             key,
         ))
@@ -303,6 +310,7 @@ impl KeyringEntry {
             wrapped_dek,
             capability_hint: self.capability_hint,
             kdf_cost: self.kdf_cost,
+            sql_root: self.sql_root,
         })
     }
 
@@ -318,6 +326,7 @@ impl KeyringEntry {
             Capability::ReadOnly => 2,
         };
         out[85] = self.kdf_cost.tag();
+        out[88..92].copy_from_slice(&self.sql_root.to_le_bytes());
         out
     }
 
@@ -349,6 +358,7 @@ impl KeyringEntry {
             wrapped_dek,
             capability_hint,
             kdf_cost: KdfCost::from_tag(buf[85])?,
+            sql_root: u32::from_le_bytes(buf[88..92].try_into().unwrap()),
         }))
     }
 }
@@ -622,7 +632,15 @@ mod tests {
 
     #[test]
     fn capacity_fits_a_page() {
-        assert_eq!(Keyring::capacity(crate::page::MAX_PAYLOAD), 45);
+        assert_eq!(Keyring::capacity(crate::page::MAX_PAYLOAD), 43);
+    }
+
+    #[test]
+    fn sql_root_survives_encoding() {
+        let (mut e, _) = entry(SCOPE_A, b"s", Capability::ReadWrite);
+        e.sql_root = 4242;
+        let decoded = KeyringEntry::decode(&e.encode()).unwrap().unwrap();
+        assert_eq!(decoded.sql_root, 4242);
     }
 
     #[test]

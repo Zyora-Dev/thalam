@@ -50,6 +50,11 @@ pub struct FileHeader {
     pub page_count: u32,
     /// First keyring page, or 0 if the database has no scopes.
     pub keyring_head: u32,
+    /// Root page of the SQL catalog tree, or 0 if none has been created.
+    ///
+    /// Without this a caller must remember the root page id out of band,
+    /// which makes a database impossible to reopen from the file alone.
+    pub sql_root: u32,
 }
 
 impl FileHeader {
@@ -62,16 +67,17 @@ impl FileHeader {
         out[30..34].copy_from_slice(&self.free_head.to_le_bytes());
         out[34..38].copy_from_slice(&self.page_count.to_le_bytes());
         out[38..42].copy_from_slice(&self.keyring_head.to_le_bytes());
-        let crc = crc32fast::hash(&out[0..42]);
-        out[42..46].copy_from_slice(&crc.to_le_bytes());
+        out[42..46].copy_from_slice(&self.sql_root.to_le_bytes());
+        let crc = crc32fast::hash(&out[0..46]);
+        out[46..50].copy_from_slice(&crc.to_le_bytes());
     }
 
     fn read_from(buf: &[u8; PAGE_SIZE]) -> Result<FileHeader> {
         if buf[0..8] != MAGIC {
             return Err(Error::BadMagic);
         }
-        let stored_crc = u32::from_le_bytes(buf[42..46].try_into().unwrap());
-        if crc32fast::hash(&buf[0..42]) != stored_crc {
+        let stored_crc = u32::from_le_bytes(buf[46..50].try_into().unwrap());
+        if crc32fast::hash(&buf[0..46]) != stored_crc {
             return Err(Error::Checksum(0));
         }
         let version = u16::from_le_bytes(buf[8..10].try_into().unwrap());
@@ -94,6 +100,7 @@ impl FileHeader {
             free_head: u32::from_le_bytes(buf[30..34].try_into().unwrap()),
             page_count: u32::from_le_bytes(buf[34..38].try_into().unwrap()),
             keyring_head: u32::from_le_bytes(buf[38..42].try_into().unwrap()),
+            sql_root: u32::from_le_bytes(buf[42..46].try_into().unwrap()),
         })
     }
 }
@@ -223,6 +230,7 @@ impl Pager {
             free_head: NO_PAGE,
             page_count: FIRST_DATA_PAGE,
             keyring_head: NO_PAGE,
+            sql_root: NO_PAGE,
         };
 
         let default_scope = root_scope_id(&salt);
@@ -280,6 +288,17 @@ impl Pager {
     /// Record where the keyring lives.
     pub fn set_keyring_head(&mut self, page: u32) -> Result<()> {
         self.header.keyring_head = page;
+        self.flush_header()
+    }
+
+    /// Root page of the SQL catalog tree, or 0 if none exists.
+    pub fn sql_root(&self) -> u32 {
+        self.header.sql_root
+    }
+
+    /// Record where the SQL catalog tree lives.
+    pub fn set_sql_root(&mut self, page: u32) -> Result<()> {
+        self.header.sql_root = page;
         self.flush_header()
     }
 

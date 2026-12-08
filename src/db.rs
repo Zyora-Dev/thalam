@@ -563,6 +563,45 @@ impl Db {
         Ok(())
     }
 
+    /// Root page of this handle's SQL catalog, or 0 if none exists.
+    ///
+    /// Each independently-keyed scope has its own catalog, stored in its
+    /// keyring entry: the file header's root is sealed under the root
+    /// scope's key, which a tenant handle cannot decrypt.
+    pub fn sql_root(&self) -> u32 {
+        match self.scope.as_ref().filter(|s| !s.is_root()) {
+            Some(scope) => {
+                let mut probe = match Pager::open(&self.path, &self.master) {
+                    Ok(p) => p,
+                    Err(_) => return 0,
+                };
+                Self::read_keyring(&mut probe)
+                    .ok()
+                    .and_then(|ring| ring.find(scope.id()).map(|e| e.sql_root))
+                    .unwrap_or(0)
+            }
+            _ => self.pager.sql_root(),
+        }
+    }
+
+    /// Record where this handle's SQL catalog lives, so the database can be
+    /// reopened without the caller remembering a page id.
+    pub fn set_sql_root(&mut self, page: u32) -> Result<()> {
+        match self.scope.as_ref().filter(|s| !s.is_root()).cloned() {
+            Some(scope) => {
+                let mut ring = self.load_keyring()?;
+                let mut entry = ring
+                    .find(scope.id())
+                    .cloned()
+                    .ok_or_else(|| Error::UnknownScope(scope.name().to_string()))?;
+                entry.sql_root = page;
+                ring.put(entry);
+                self.store_keyring(&ring)
+            }
+            _ => self.pager.set_sql_root(page),
+        }
+    }
+
     /// One past the highest page id ever allocated.
     pub fn page_count(&self) -> u32 {
         self.pager.page_count()

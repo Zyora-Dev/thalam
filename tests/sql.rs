@@ -833,3 +833,36 @@ fn null_comparisons_use_three_valued_logic() {
         .unwrap();
     assert_eq!(or_true.rows().len(), 2, "true OR unknown must be true");
 }
+
+/// Regression: `ORDER BY` parses into the `Query`, not the `Select`, so
+/// checking the `Select` alone let it through — and rows came back in
+/// primary key order as though the clause had been applied. Same shape as
+/// the JOIN bug: a clause silently ignored is worse than one rejected.
+#[test]
+fn unsupported_query_clauses_are_rejected() {
+    let (_d, mut db, mut sql) = fresh();
+    users(&mut db, &mut sql);
+    sql.execute(
+        &mut db,
+        "INSERT INTO users (id, name) VALUES (1, 'b'), (2, 'a')",
+    )
+    .unwrap();
+
+    for statement in [
+        "SELECT * FROM users ORDER BY name",
+        "SELECT * FROM users ORDER BY name DESC",
+        "SELECT DISTINCT name FROM users",
+        "SELECT * FROM users LIMIT 1 OFFSET 1",
+    ] {
+        assert!(
+            sql.execute(&mut db, statement).is_err(),
+            "silently accepted: {statement}"
+        );
+    }
+
+    // LIMIT on its own is supported and must still work.
+    let out = sql
+        .execute(&mut db, "SELECT id FROM users LIMIT 1")
+        .unwrap();
+    assert_eq!(out.rows().len(), 1);
+}
