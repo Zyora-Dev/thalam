@@ -31,7 +31,7 @@
 //! # Zero configuration
 //!
 //! A database with no scopes has exactly one key and behaves as if this
-//! module did not exist. The machinery appears when [`Db::scope`] is first
+//! module did not exist. The machinery appears when [`Db::scope`](crate::Db::scope) is first
 //! called, not before.
 //!
 //! # Derivation

@@ -1,13 +1,26 @@
 [package]
 name = "thalam"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
-description = "Lightweight embedded SQL database, encrypted by default"
+description = "Embedded SQL database, encrypted by default, with per-tenant keys and vector search"
 license = "Apache-2.0"
 repository = "https://github.com/Zyora-Dev/thalam"
-keywords = ["database", "embedded", "sql", "encryption"]
-categories = ["database-implementations"]
+homepage = "https://github.com/Zyora-Dev/thalam"
+documentation = "https://docs.rs/thalam"
+readme = "README.md"
+keywords = ["database", "embedded", "sql", "encryption", "vector"]
+categories = ["database-implementations", "cryptography"]
+# Benchmarks pull in SQLCipher and build OpenSSL from source; no reason to
+# ship that to anyone running `cargo install`.
+exclude = ["benches/", "fuzz/", "target/", "/.github/"]
+# benches/ is excluded from the package, so auto-discovery would declare a
+# target whose source is not shipped. See benches/README.md.
+autobenches = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 aes-gcm = "0.10.3"
@@ -32,16 +45,15 @@ proptest = "1.5.0"
 criterion = { version = "0.5.1", features = ["html_reports"] }
 # bundled-sqlcipher-vendored-openssl builds SQLCipher from source, so the
 # comparison is against real page-level encryption rather than plain SQLite.
+# Needed by benches/ and tests/differential.rs; both are excluded from the
+# published package, but the dependency stays declared so `cargo test`
+# runs the differential suite in a checkout.
 rusqlite = { version = "0.32.1", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 [[bin]]
 name = "thalam"
 path = "src/bin/thalam.rs"
 required-features = ["cli"]
-
-[[bench]]
-name = "engines"
-harness = false
 
 [profile.release]
 opt-level = 3

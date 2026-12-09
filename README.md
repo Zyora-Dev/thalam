@@ -1,5 +1,9 @@
 # Thalam
 
+[![crates.io](https://img.shields.io/crates/v/thalam.svg)](https://crates.io/crates/thalam)
+[![docs.rs](https://docs.rs/thalam/badge.svg)](https://docs.rs/thalam)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 **An embedded SQL database that is encrypted by default, with tenants
 isolated by key rather than by permission.**
 
@@ -22,11 +26,22 @@ db.commit()?;
 
 ---
 
-## Status: early. Do not store data you cannot lose.
+## Install
+
+```sh
+cargo add thalam                      # library
+cargo install thalam                  # the `thalam` CLI
+```
+
+## Status: 0.1.0. Do not store data you cannot lose.
 
 Every layer works and is tested. Nothing here has been audited, and no
 database earns trust until it has not lost anyone's data for years. Thalam
 has not had those years.
+
+**The on-disk format is not stable before 1.0.** A database written by 0.1
+is not guaranteed to open under 0.2, and there is no migration path yet.
+See [CHANGELOG.md](CHANGELOG.md).
 
 | | |
 |---|---|
@@ -227,11 +242,13 @@ implementation's own assumptions:
 ## Building
 
 ```sh
-cargo build --release          # binary at target/release/thalam
+cargo build --release               # binary at target/release/thalam
 cargo build --no-default-features   # library only, no CLI
 ```
 
 Rust 1.75 or later. The CLI is behind the default `cli` feature.
+Benchmarks are not part of the published crate; see
+[benches/README.md](benches/README.md) to run them from a checkout.
 
 ## Limits
 
