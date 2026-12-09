@@ -160,6 +160,28 @@ Keys are compared as byte strings, so encode integers big-endian if you need
 numeric ordering. `thalam::Value::encode_key` does this correctly, including
 the sign-bit flip that makes negative numbers sort first.
 
+## Concurrency
+
+A `Db` handle holds an exclusive advisory lock on its file. A second handle
+— in this process or another — is refused:
+
+```rust
+let first = Db::open("app.db", &key)?;
+match Db::open("app.db", &key) {
+    Err(Error::Locked { .. }) => { /* expected */ }
+    _ => unreachable!(),
+}
+```
+
+The lock releases when the handle drops, so reopening after a clean close
+works, and a crashed process does not leave a database stuck — the
+operating system releases its locks.
+
+Handles from [`Db::scope`] and [`Db::open_scope`] share the lock they were
+opened from rather than taking their own.
+
+Concurrent readers are not supported. `Db` is neither `Send` nor `Sync`.
+
 ## Errors
 
 ```rust
@@ -187,7 +209,7 @@ tampered page: telling an attacker which occurred is a free oracle.
 | Maximum key | 512 bytes |
 | Maximum value inline | 4,032 bytes |
 | Scopes per database | 43 |
-| Concurrency | single writer, in-process |
+| Concurrency | single writer, enforced by an advisory file lock |
 
 ## Example programs
 

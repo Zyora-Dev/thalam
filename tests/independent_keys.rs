@@ -215,6 +215,9 @@ fn destroying_the_key_erases_the_scope() {
     // it would have unwrapped is gone.
     assert!(db.open_scope("departing", b"their secret").is_err());
     assert!(db.read_page(id).is_err());
+    // Released before reopening: a handle holds an exclusive lock for its
+    // whole lifetime.
+    drop(db);
 
     // It stays gone across a reopen.
     let db = Db::open(&path, &db_key()).unwrap();

@@ -73,6 +73,7 @@ pub mod db;
 pub mod error;
 pub mod hnsw;
 pub mod keyring;
+pub mod lock;
 pub mod node;
 pub mod overflow;
 pub mod page;

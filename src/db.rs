@@ -22,10 +22,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::crypto::{Key, SALT_LEN};
 use crate::error::{Error, Result};
 use crate::keyring::{KdfCost, Keyring, KeyringEntry};
+use crate::lock::FileLock;
 use crate::page::{PageType, MAX_PAYLOAD};
 use crate::pager::{random_salt, Pager};
 use crate::scope::{scope_id, Capability, Scope};
@@ -45,6 +47,14 @@ pub struct Db {
     path: PathBuf,
     /// Master key, retained so scopes can be derived on demand.
     master: Key,
+    /// Exclusive access to the file, released when this handle drops.
+    ///
+    /// Scoped handles share the original handle's lock rather than taking
+    /// their own: they are the same process writing the same file, and a
+    /// second acquisition would fail against itself.
+    _lock: Option<Arc<FileLock>>,
+    /// Shared with any scoped handle opened from this one.
+    lock: Option<Arc<FileLock>>,
     /// The scope this handle writes and reads under, if any.
     scope: Option<Scope>,
 }
@@ -69,6 +79,7 @@ impl Db {
     /// Create a database, failing if one exists at `path`.
     pub fn create(path: impl AsRef<Path>, key: &Key) -> Result<Db> {
         let path = path.as_ref().to_path_buf();
+        let lock = Arc::new(FileLock::acquire(&path)?);
         let salt = random_salt();
         let pager = Pager::create(&path, key, salt)?;
         let wal = Wal::open(wal_path(&path), key)?;
@@ -79,6 +90,8 @@ impl Db {
             uncommitted: Vec::new(),
             path,
             master: key.clone(),
+            _lock: Some(lock.clone()),
+            lock: Some(lock),
             scope: None,
         })
     }
@@ -92,6 +105,7 @@ impl Db {
         passphrase: &[u8],
     ) -> Result<(Db, [u8; SALT_LEN])> {
         let path = path.as_ref().to_path_buf();
+        let lock = Arc::new(FileLock::acquire(&path)?);
         let salt = random_salt();
         let key = Key::derive(passphrase, &salt)?;
         let pager = Pager::create(&path, &key, salt)?;
@@ -104,6 +118,8 @@ impl Db {
                 uncommitted: Vec::new(),
                 path,
                 master: key,
+                _lock: Some(lock.clone()),
+                lock: Some(lock),
                 scope: None,
             },
             salt,
@@ -113,6 +129,7 @@ impl Db {
     /// Open an existing database, replaying the log if a crash left one.
     pub fn open(path: impl AsRef<Path>, key: &Key) -> Result<Db> {
         let path = path.as_ref().to_path_buf();
+        let lock = Arc::new(FileLock::acquire(&path)?);
         let pager = Pager::open(&path, key)?;
         let wal = Wal::open(wal_path(&path), key)?;
         let mut db = Db {
@@ -122,6 +139,8 @@ impl Db {
             uncommitted: Vec::new(),
             path,
             master: key.clone(),
+            _lock: Some(lock.clone()),
+            lock: Some(lock),
             scope: None,
         };
         db.recover()?;
@@ -242,6 +261,8 @@ impl Db {
             uncommitted: Vec::new(),
             path: self.path.clone(),
             master: self.master.clone(),
+            _lock: self.lock.clone(),
+            lock: self.lock.clone(),
             scope: Some(scope),
         };
         db.recover()?;
@@ -386,6 +407,10 @@ impl Db {
             uncommitted: Vec::new(),
             path: self.path.clone(),
             master: self.master.clone(),
+            // Shares the parent's lock: the same process writing the same
+            // file, so a second acquisition would fail against itself.
+            _lock: self.lock.clone(),
+            lock: self.lock.clone(),
             scope: Some(scope),
         };
         db.recover()?;

@@ -142,6 +142,19 @@ Two honest limits: the bytes remain until those pages are reused, so where
 regulation demands actual erasure, follow this with a compaction; and
 anyone who copied the file and its keyring beforehand is unaffected.
 
+## One at a time
+
+Every command holds an exclusive lock for as long as it runs. A second
+command on the same database is refused rather than allowed to corrupt it:
+
+```
+thalam: database app.db is open in another process or handle.
+Thalam allows one writer at a time; close the other one first.
+```
+
+This matters most with `shell`, which holds the database for the whole
+session. Exit the shell before running other commands against that file.
+
 ## Exit codes
 
 `0` on success, `1` on any error, with the message on stderr prefixed

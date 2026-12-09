@@ -226,9 +226,13 @@ fn passphrase_roundtrip_end_to_end() {
         id
     };
 
-    let mut db = Db::open_with_passphrase(&path, b"a long passphrase").unwrap();
-    assert_eq!(db.read_page(id).unwrap().1, b"phrase protected");
+    {
+        let mut db = Db::open_with_passphrase(&path, b"a long passphrase").unwrap();
+        assert_eq!(db.read_page(id).unwrap().1, b"phrase protected");
+    }
 
+    // Opened separately: a handle holds an exclusive lock for its lifetime,
+    // so two live handles on one file is exactly what locking prevents.
     let mut wrong = Db::open_with_passphrase(&path, b"not the passphrase").unwrap();
     assert!(wrong.read_page(id).is_err());
 }

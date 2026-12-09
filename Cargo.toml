@@ -32,6 +32,9 @@ rand = "0.8.5"
 crc32fast = "1.4.2"
 thiserror = "1.0.69"
 sqlparser = "0.52.0"
+# Safe wrappers over flock and LockFileEx, so the crate keeps
+# #![forbid(unsafe_code)] rather than carving out an exception for FFI.
+fs4 = "0.12.0"
 clap = { version = "4.5.23", features = ["derive"], optional = true }
 rustyline = { version = "14.0.0", optional = true }
 

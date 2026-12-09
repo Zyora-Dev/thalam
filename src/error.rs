@@ -44,6 +44,23 @@ pub enum Error {
     #[error("page {0} write counter exhausted; re-key required")]
     CounterExhausted(u32),
 
+    /// Another process holds the database open.
+    ///
+    /// Thalam has a single writer, and this is how that is enforced across
+    /// processes. Without it two programs would write to one file and
+    /// corrupt it with no error at all.
+    #[error(
+        "database {path} is open in another process or handle. \
+         Thalam allows one writer at a time; close the other one first."
+    )]
+    Locked {
+        path: String,
+        /// The underlying OS message. Not in the displayed error, which a
+        /// user reads: "Resource temporarily unavailable" explains
+        /// nothing. Kept for diagnostics.
+        reason: String,
+    },
+
     /// Key material was not supplied or could not be read.
     #[error("key error: {0}")]
     Key(String),

@@ -5,6 +5,16 @@ Thalam follows [semantic versioning](https://semver.org). Before 1.0 the
 migration path: a database written by 0.1 is not guaranteed to open under
 0.2. Do not store data you cannot recreate.
 
+## Unreleased
+
+### Added
+
+- **Advisory file locking.** Opening a database takes an exclusive lock on
+  a `<database>-lock` sidecar, held for the life of the handle. Two
+  processes opening the same file previously both wrote to it and corrupted
+  it with no error; the second is now refused with a message naming the
+  file. Scoped handles share their parent's lock.
+
 ## 0.1.0 — 2026-12-09
 
 First release. Every layer is implemented and tested; none has been
@@ -79,7 +89,8 @@ audited or run in production.
 - No JOINs, aggregates, `GROUP BY`, subqueries or `ORDER BY` except by
   vector distance. All are rejected with an error, never approximated.
 - No prepared statements; every statement is re-parsed.
-- Single writer per process.
+- Single writer, now enforced across processes by an advisory lock.
+  Concurrent readers are not implemented.
 - A filtered vector query scans every row rather than using an index to
   narrow candidates first.
 - Maximum database size 64 GiB, maximum 43 scopes.

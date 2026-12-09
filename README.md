@@ -143,6 +143,35 @@ computation becomes the bottleneck. It is not yet.
 Run `cargo run --example vectors` to see the feature,
 `cargo run --release --example hnsw_speed` to reproduce the table.
 
+## Concurrency
+
+One writer at a time, enforced rather than documented. Opening a database
+takes an advisory lock on a `<database>-lock` sidecar, held for the life of
+the handle and released when the process exits — including when it crashes,
+because the operating system owns it.
+
+```
+$ thalam exec app.db "SELECT * FROM users"
+thalam: database app.db is open in another process or handle.
+Thalam allows one writer at a time; close the other one first.
+```
+
+Without this, two processes would both write to one file and corrupt it
+with no error at all. A missing feature is a limitation; silent corruption
+is a bug.
+
+Scoped handles share their parent's lock, so a tenant session opened from
+an existing handle is not refused by it.
+
+The lock is **advisory**: it stops two programs that both use Thalam, which
+is the realistic accident. It does not stop something deliberately writing
+to the file behind your back — nothing short of filesystem permissions
+does.
+
+Concurrent *readers* are not implemented yet. The WAL design supports
+SQLite's model of one writer alongside many readers, and that is the next
+piece of concurrency work.
+
 ## Multi-tenancy
 
 ```sh
@@ -259,7 +288,7 @@ Benchmarks are not part of the published crate; see
 | Maximum key | 512 bytes |
 | Maximum inline value | 4,032 bytes |
 | Scopes per database | 43 |
-| Concurrency | single writer, in-process |
+| Concurrency | single writer, enforced by an advisory file lock |
 
 ## License
 
