@@ -5,15 +5,35 @@ Thalam follows [semantic versioning](https://semver.org). Before 1.0 the
 migration path: a database written by 0.1 is not guaranteed to open under
 0.2. Do not store data you cannot recreate.
 
-## Unreleased
+## 0.2.0 — 2026-12-09
 
-### Added
+### Fixed
 
-- **Advisory file locking.** Opening a database takes an exclusive lock on
-  a `<database>-lock` sidecar, held for the life of the handle. Two
-  processes opening the same file previously both wrote to it and corrupted
-  it with no error; the second is now refused with a message naming the
-  file. Scoped handles share their parent's lock.
+- **Two processes could corrupt a database with no error.** Opening a
+  database now takes an exclusive advisory lock on a `<database>-lock`
+  sidecar, held for the life of the handle and released when the process
+  exits, including on a crash. A second open — in this process or another —
+  fails with [`Error::Locked`] naming the file.
+
+  This is the reason for the version bump: code that held two handles on
+  one file used to work by accident and now returns an error. It was
+  corrupting data.
+
+### Changed
+
+- Scoped handles from `Db::scope` and `Db::open_scope` share the lock they
+  were opened from, rather than taking their own.
+- The lock error does not include the OS message. "Resource temporarily
+  unavailable" explains nothing to someone trying to understand why a
+  command failed; the reason stays in the error struct for diagnostics.
+
+### Notes
+
+- The on-disk format is unchanged from 0.1.0. The lock file is a sidecar
+  and carries no data; deleting it while no handle is open is harmless.
+- Concurrent readers are still not implemented. The WAL supports SQLite's
+  model of one writer alongside many readers, which is the next piece of
+  concurrency work.
 
 ## 0.1.0 — 2026-12-09
 
