@@ -486,6 +486,305 @@ fn scope_open(c: &mut Criterion) {
     group.finish();
 }
 
+/// Vector search against what SQLite users actually do without an
+/// extension: store embeddings as BLOBs, read every row, and compute
+/// distance in application code.
+///
+/// This is not a comparison against a vector database. SQLite has no vector
+/// type, so the SQLite side here is a hand-written scan -- which is exactly
+/// the alternative Thalam's `VECTOR(n)` replaces, and the honest thing to
+/// measure it against. A dedicated extension such as sqlite-vec would be a
+/// different and also brute-force comparison.
+fn vector_search(c: &mut Criterion) {
+    const DIMENSION: usize = 32;
+
+    for rows in [1_000usize, 10_000] {
+        let mut group = c.benchmark_group(format!("vector_top10_{rows}_rows"));
+        group.sample_size(20);
+
+        // Deterministic vectors, identical on both sides.
+        let mut seed = 42u64;
+        let mut next = move || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            ((seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u32 << 24) as f32) - 0.5
+        };
+        let vectors: Vec<Vec<f32>> = (0..rows)
+            .map(|_| (0..DIMENSION).map(|_| next()).collect())
+            .collect();
+        let query: Vec<f32> = (0..DIMENSION).map(|_| next()).collect();
+        let query_literal = format!(
+            "'[{}]'",
+            query
+                .iter()
+                .map(|v| format!("{v:.4}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+
+        // --- Thalam: VECTOR(n) with ORDER BY ... LIMIT ---
+        let dir = TempDir::new().unwrap();
+        let mut db = Db::create(dir.path().join("v.db"), &Key::from_bytes(KEY)).unwrap();
+        let mut sql = Sql::create(&mut db).unwrap();
+        sql.execute(
+            &mut db,
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, e VECTOR(32))",
+        )
+        .unwrap();
+        for (i, v) in vectors.iter().enumerate() {
+            let parts: Vec<String> = v.iter().map(|x| format!("{x:.4}")).collect();
+            sql.execute(
+                &mut db,
+                &format!(
+                    "INSERT INTO docs (id, e) VALUES ({i}, '[{}]')",
+                    parts.join(",")
+                ),
+            )
+            .unwrap();
+        }
+        db.commit().unwrap();
+        db.checkpoint().unwrap();
+
+        let statement = format!("SELECT id FROM docs ORDER BY e <-> {query_literal} LIMIT 10");
+        group.bench_function("thalam", |b| {
+            b.iter(|| {
+                let out = sql.execute(&mut db, &statement).unwrap();
+                assert_eq!(out.rows().len(), 10);
+            })
+        });
+
+        // --- SQLite: BLOBs, scanned and scored in application code ---
+        for encrypted in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let conn = Connection::open(dir.path().join("v.db")).unwrap();
+            if encrypted {
+                conn.pragma_update(None, "key", SQLCIPHER_KEY).unwrap();
+            }
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch("CREATE TABLE docs (id INTEGER PRIMARY KEY, e BLOB)")
+                .unwrap();
+            {
+                let tx = conn.unchecked_transaction().unwrap();
+                let mut stmt = tx
+                    .prepare("INSERT INTO docs (id, e) VALUES (?1, ?2)")
+                    .unwrap();
+                for (i, v) in vectors.iter().enumerate() {
+                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    stmt.execute(rusqlite::params![i as i64, bytes]).unwrap();
+                }
+                drop(stmt);
+                tx.commit().unwrap();
+            }
+
+            let label = if encrypted {
+                "sqlcipher_blob"
+            } else {
+                "sqlite_blob"
+            };
+            group.bench_function(label, |b| {
+                b.iter(|| {
+                    let mut stmt = conn.prepare("SELECT id, e FROM docs").unwrap();
+                    let mut scored: Vec<(f32, i64)> = stmt
+                        .query_map([], |row| {
+                            let id: i64 = row.get(0)?;
+                            let bytes: Vec<u8> = row.get(1)?;
+                            // Squared L2, matching Thalam's <-> operator.
+                            let distance: f32 = bytes
+                                .chunks_exact(4)
+                                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                                .zip(&query)
+                                .map(|(a, b)| {
+                                    let d = a - b;
+                                    d * d
+                                })
+                                .sum();
+                            Ok((distance, id))
+                        })
+                        .unwrap()
+                        .map(|r| r.unwrap())
+                        .collect();
+                    scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                    scored.truncate(10);
+                    assert_eq!(scored.len(), 10);
+                })
+            });
+        }
+
+        group.finish();
+    }
+}
+
+/// Filtered vector search: the case a plain scan handles badly and a naive
+/// index handles worse.
+fn filtered_vector_search(c: &mut Criterion) {
+    const ROWS: usize = 10_000;
+    const DIMENSION: usize = 32;
+
+    let mut group = c.benchmark_group("vector_filtered_top10_10k");
+    group.sample_size(20);
+
+    let mut seed = 99u64;
+    let mut next = move || {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        ((seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u32 << 24) as f32) - 0.5
+    };
+    let vectors: Vec<Vec<f32>> = (0..ROWS)
+        .map(|_| (0..DIMENSION).map(|_| next()).collect())
+        .collect();
+    let query: Vec<f32> = (0..DIMENSION).map(|_| next()).collect();
+    let query_literal = format!(
+        "'[{}]'",
+        query
+            .iter()
+            .map(|v| format!("{v:.4}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+
+    // One row in ten matches the predicate.
+    let dir = TempDir::new().unwrap();
+    let mut db = Db::create(dir.path().join("v.db"), &Key::from_bytes(KEY)).unwrap();
+    let mut sql = Sql::create(&mut db).unwrap();
+    sql.execute(
+        &mut db,
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, bucket TEXT NOT NULL, e VECTOR(32))",
+    )
+    .unwrap();
+    for (i, v) in vectors.iter().enumerate() {
+        let parts: Vec<String> = v.iter().map(|x| format!("{x:.4}")).collect();
+        let bucket = if i % 10 == 0 { "keep" } else { "drop" };
+        sql.execute(
+            &mut db,
+            &format!(
+                "INSERT INTO docs (id, bucket, e) VALUES ({i}, '{bucket}', '[{}]')",
+                parts.join(",")
+            ),
+        )
+        .unwrap();
+    }
+    db.commit().unwrap();
+    db.checkpoint().unwrap();
+
+    let statement = format!(
+        "SELECT id FROM docs WHERE bucket = 'keep' ORDER BY e <-> {query_literal} LIMIT 10"
+    );
+    group.bench_function("thalam", |b| {
+        b.iter(|| {
+            let out = sql.execute(&mut db, &statement).unwrap();
+            assert_eq!(out.rows().len(), 10);
+        })
+    });
+
+    let dir = TempDir::new().unwrap();
+    let conn = Connection::open(dir.path().join("v.db")).unwrap();
+    conn.pragma_update(None, "key", SQLCIPHER_KEY).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    conn.execute_batch("CREATE TABLE docs (id INTEGER PRIMARY KEY, bucket TEXT NOT NULL, e BLOB)")
+        .unwrap();
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        let mut stmt = tx
+            .prepare("INSERT INTO docs (id, bucket, e) VALUES (?1, ?2, ?3)")
+            .unwrap();
+        for (i, v) in vectors.iter().enumerate() {
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let bucket = if i % 10 == 0 { "keep" } else { "drop" };
+            stmt.execute(rusqlite::params![i as i64, bucket, bytes])
+                .unwrap();
+        }
+        drop(stmt);
+        tx.commit().unwrap();
+    }
+
+    group.bench_function("sqlcipher_blob", |b| {
+        b.iter(|| {
+            let mut stmt = conn
+                .prepare("SELECT id, e FROM docs WHERE bucket = 'keep'")
+                .unwrap();
+            let mut scored: Vec<(f32, i64)> = stmt
+                .query_map([], |row| {
+                    let id: i64 = row.get(0)?;
+                    let bytes: Vec<u8> = row.get(1)?;
+                    let distance: f32 = bytes
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .zip(&query)
+                        .map(|(a, b)| {
+                            let d = a - b;
+                            d * d
+                        })
+                        .sum();
+                    Ok((distance, id))
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            scored.truncate(10);
+            assert_eq!(scored.len(), 10);
+        })
+    });
+
+    group.finish();
+}
+
+/// The HNSW graph on its own, against brute force over the same vectors.
+///
+/// Neither touches storage, so this isolates the search itself -- which is
+/// why the graph is not in the query path: it wins here and the win is
+/// swamped by the cost of reading the vectors.
+fn hnsw_graph(c: &mut Criterion) {
+    use thalam::hnsw::Hnsw;
+    use thalam::vector::{Metric, Vector};
+
+    const ROWS: usize = 20_000;
+    const DIMENSION: usize = 32;
+
+    let mut group = c.benchmark_group("hnsw_graph_20k");
+    group.sample_size(50);
+
+    let mut seed = 7u64;
+    let mut next = move || {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        ((seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u32 << 24) as f32) - 0.5
+    };
+    let vectors: Vec<Vector> = (0..ROWS)
+        .map(|_| Vector::new((0..DIMENSION).map(|_| next()).collect()).unwrap())
+        .collect();
+    let query = Vector::new((0..DIMENSION).map(|_| next()).collect()).unwrap();
+
+    let mut index = Hnsw::new(Metric::L2, DIMENSION);
+    for (i, v) in vectors.iter().enumerate() {
+        index.insert(i as u64, v.clone()).unwrap();
+    }
+
+    group.bench_function("hnsw_search", |b| {
+        b.iter(|| {
+            let found = index.search(&query, 10).unwrap();
+            assert_eq!(found.len(), 10);
+        })
+    });
+
+    group.bench_function("brute_force_in_memory", |b| {
+        b.iter(|| {
+            let mut scored: Vec<(f32, usize)> = vectors
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (v.distance(&query, Metric::L2).unwrap(), i))
+                .collect();
+            scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            scored.truncate(10);
+        })
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     inserts,
@@ -493,6 +792,9 @@ criterion_group!(
     index_lookups,
     scans,
     filtered_scans,
+    vector_search,
+    filtered_vector_search,
+    hnsw_graph,
     thalam_internals,
     scope_open,
 );

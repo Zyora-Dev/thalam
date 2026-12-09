@@ -98,6 +98,17 @@ deliberately not wired into the query path — see the note in `src/sql.rs`.
 
 `cargo run --release --example hnsw_speed` reproduces the table.
 
+A `WHERE` clause costs nothing extra: the predicate is evaluated against
+values the scan already decoded, before the embedding is read, so a
+rejected row never pays for its vector. Filtered and unfiltered queries
+measure the same.
+
+What a predicate does **not** yet do is reduce the number of rows scanned.
+A filtered vector query reads every row in the table and discards the
+non-matching ones, where a plain `SELECT ... WHERE` would use an index.
+Making the vector path use the planner is the next improvement; until then
+a selective filter saves the vector reads but not the row reads.
+
 ### INSERT
 
 ```sql

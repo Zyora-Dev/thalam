@@ -782,3 +782,127 @@ mod indexed {
         );
     }
 }
+
+/// The lazy ranking path blanks the vector cell in the values it carries,
+/// because the embedding is held separately. A predicate that reads the
+/// vector column must still see the real value, not the placeholder.
+#[test]
+fn predicate_on_the_vector_column_itself() {
+    let (_d, mut db, mut sql) = fresh();
+    sql.execute(
+        &mut db,
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, label TEXT NOT NULL, embedding VECTOR(2))",
+    )
+    .unwrap();
+
+    sql.execute(
+        &mut db,
+        &format!(
+            "INSERT INTO docs (id, label, embedding) VALUES (1, 'has', {})",
+            vec_literal(&[1.0, 0.0])
+        ),
+    )
+    .unwrap();
+    sql.execute(&mut db, "INSERT INTO docs (id, label) VALUES (2, 'none')")
+        .unwrap();
+
+    // IS NOT NULL on the vector column: row 1 qualifies, row 2 does not.
+    // A blanked placeholder would make row 1 look NULL and return nothing.
+    let out = sql
+        .execute(
+            &mut db,
+            &format!(
+                "SELECT label FROM docs WHERE embedding IS NOT NULL \
+                 ORDER BY embedding <-> {} LIMIT 5",
+                vec_literal(&[1.0, 0.0])
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        out.rows().len(),
+        1,
+        "predicate on the vector column was wrong"
+    );
+    assert_eq!(out.rows()[0][0], Value::Text("has".into()));
+
+    // And the inverse must match nothing, since the only ranked row has
+    // an embedding.
+    let inverse = sql
+        .execute(
+            &mut db,
+            &format!(
+                "SELECT label FROM docs WHERE embedding IS NULL \
+                 ORDER BY embedding <-> {} LIMIT 5",
+                vec_literal(&[1.0, 0.0])
+            ),
+        )
+        .unwrap();
+    assert_eq!(inverse.rows().len(), 0);
+}
+
+/// Filtered and unfiltered paths must agree on the rows they share.
+#[test]
+fn filtered_and_unfiltered_agree() {
+    let (_d, mut db, mut sql) = fresh();
+    sql.execute(
+        &mut db,
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, keep INTEGER, e VECTOR(4))",
+    )
+    .unwrap();
+
+    for i in 0..500u32 {
+        let values = [i as f32, (i % 11) as f32, (i % 7) as f32, 1.0];
+        sql.execute(
+            &mut db,
+            &format!(
+                "INSERT INTO docs (id, keep, e) VALUES ({i}, {}, {})",
+                i % 2,
+                vec_literal(&values)
+            ),
+        )
+        .unwrap();
+    }
+
+    let query = vec_literal(&[250.0, 5.0, 3.0, 1.0]);
+
+    // Every row matches, so the filtered result must equal the unfiltered.
+    let all = sql
+        .execute(
+            &mut db,
+            &format!("SELECT id FROM docs ORDER BY e <-> {query} LIMIT 10"),
+        )
+        .unwrap();
+    let trivially_filtered = sql
+        .execute(
+            &mut db,
+            &format!("SELECT id FROM docs WHERE keep >= 0 ORDER BY e <-> {query} LIMIT 10"),
+        )
+        .unwrap();
+    assert_eq!(
+        all.rows(),
+        trivially_filtered.rows(),
+        "an always-true predicate changed the result"
+    );
+
+    // A real filter must be a subset of the full ranking, in the same order.
+    let odd_only = sql
+        .execute(
+            &mut db,
+            &format!("SELECT id FROM docs WHERE keep = 1 ORDER BY e <-> {query} LIMIT 10"),
+        )
+        .unwrap();
+    let full = sql
+        .execute(
+            &mut db,
+            &format!("SELECT id FROM docs ORDER BY e <-> {query}"),
+        )
+        .unwrap();
+    let expected: Vec<&Vec<Value>> = full
+        .rows()
+        .iter()
+        .filter(|r| matches!(r[0], Value::Integer(i) if i % 2 == 1))
+        .take(10)
+        .collect();
+    let got: Vec<&Vec<Value>> = odd_only.rows().iter().collect();
+    assert_eq!(got, expected, "filtered ranking diverged from the full one");
+}

@@ -599,7 +599,7 @@ impl Sql {
             )));
         }
 
-        let candidates = self.scan_vectors(db, table, column_index, key_index)?;
+        let candidates = self.scan_candidates(db, table, column_index, key_index)?;
         if candidates.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -607,14 +607,72 @@ impl Sql {
         // The predicate decides which candidates are eligible. Evaluating
         // it needs the row, so it is resolved here -- but only for rows the
         // predicate actually examines, and the vector is already in hand.
+        // Which columns the predicate reads, so the rest stay unresolved.
+        // `None` means the expression is one this cannot analyse, and the
+        // whole row is decoded rather than guessing at a subset.
+        let needed: Option<Vec<usize>> = selection.and_then(|expr| {
+            let mut columns = Vec::new();
+            predicate_columns(expr, table, &mut columns).map(|()| columns)
+        });
+
         let mut scored: Vec<(f32, Vec<u8>, Vec<u8>)> = Vec::with_capacity(candidates.len());
-        for (key, vector, bytes) in candidates {
+        for candidate in candidates {
+            let Candidate {
+                key,
+                cell,
+                mut values,
+                bytes,
+            } = candidate;
+
+            // The predicate runs against values the scan already decoded,
+            // and before an overflowed embedding is read -- so a selective
+            // filter saves both the second decode and the reads it rejects.
             if let Some(expr) = selection {
-                let row = Self::decode_row_resolving(db, &bytes)?;
-                if !evaluate(expr, table, &row)? {
-                    continue;
+                match &needed {
+                    Some(columns) => {
+                        // The vector cell was blanked to avoid cloning a
+                        // large embedding twice, so a predicate that reads
+                        // that column must have it put back -- otherwise
+                        // `WHERE embedding IS NOT NULL` sees a placeholder
+                        // and matches nothing.
+                        if columns.contains(&column_index) {
+                            if let Some(v) = cell.resolve(db)? {
+                                values[column_index] = Value::Vector(v);
+                            }
+                        }
+                        // Resolve only the overflowed columns the predicate
+                        // actually reads; the rest stay placeholders.
+                        for &i in columns {
+                            let reference = match values.get(i) {
+                                Some(Value::Overflow(page, len)) => Some((*page, *len)),
+                                _ => None,
+                            };
+                            if let Some((page, len)) = reference {
+                                let raw = overflow::read(
+                                    db,
+                                    OverflowRef {
+                                        first_page: page,
+                                        total_len: len,
+                                    },
+                                )?;
+                                values[i] = Value::decode(&raw)?.0;
+                            }
+                        }
+                        if !evaluate(expr, table, &values)? {
+                            continue;
+                        }
+                    }
+                    None => {
+                        let row = Self::decode_row_resolving(db, &bytes)?;
+                        if !evaluate(expr, table, &row)? {
+                            continue;
+                        }
+                    }
                 }
             }
+            let Some(vector) = cell.resolve(db)? else {
+                continue;
+            };
             let distance = vector.distance(&order.query, order.metric)?;
             // Equal distances are common -- integer coordinates produce
             // them constantly -- so ties break on the primary key. Without
@@ -915,58 +973,50 @@ impl Sql {
         Ok(encode_row(&spilled))
     }
 
-    /// Vectors for one column, without materialising whole rows.
+    /// Candidate rows for a vector search, without resolving their
+    /// embeddings.
     ///
-    /// The scan path decodes every row and resolves every overflow
-    /// reference, which for a vector column means reading the full
-    /// embedding of every row before a single distance is computed.
-    /// Measured at 20,000 rows: that read cost 1.82 ms while the search
-    /// itself took 0.157 ms, so the search was optimising the wrong 8%.
-    ///
-    /// This reads the leaf entries, pulls out just the key column and the
-    /// vector reference, and resolves only the vectors. Other columns stay
-    /// as unread bytes until a row is actually selected.
-    fn scan_vectors(
+    /// Returns each row's key, its raw leaf bytes, and *how to get* its
+    /// vector rather than the vector itself. Resolving an embedding means
+    /// reading an overflow chain, and under a selective predicate most
+    /// candidates are discarded — so reading them all first wastes exactly
+    /// the work the filter was going to save.
+    fn scan_candidates(
         &self,
         db: &mut Db,
         table: &TableDef,
         column_index: usize,
         key_index: usize,
-    ) -> Result<Vec<(Value, Vector, Vec<u8>)>> {
+    ) -> Result<Vec<Candidate>> {
         let entries = self.tree.prefix(db, &table.row_prefix())?;
         let mut out = Vec::with_capacity(entries.len());
 
         for (_, bytes) in entries {
-            // Decoding the row is cheap; it is resolving the overflow
-            // references that costs, and only the vector's is resolved.
-            let values = decode_row(&bytes)?;
-            let Some(key) = values.get(key_index) else {
+            let mut values = decode_row(&bytes)?;
+            let Some(key) = values.get(key_index).cloned() else {
                 continue;
             };
-            let Some(cell) = values.get(column_index) else {
-                continue;
-            };
-
-            let vector = match cell {
-                Value::Vector(v) => v.clone(),
-                Value::Overflow(first_page, total_len) => {
-                    let raw = overflow::read(
-                        db,
-                        OverflowRef {
-                            first_page: *first_page,
-                            total_len: *total_len,
-                        },
-                    )?;
-                    match Value::decode(&raw)? {
-                        (Value::Vector(v), _) => v,
-                        _ => continue,
-                    }
-                }
+            // Carry the vector cell forward rather than re-decoding later:
+            // an inline vector is already in hand, and an overflowed one
+            // becomes a reference to resolve only if the row survives.
+            let cell = match values.get(column_index) {
+                Some(Value::Vector(v)) => VectorCell::Inline(v.clone()),
+                Some(Value::Overflow(page, len)) => VectorCell::Overflowed(*page, *len),
                 // A row without an embedding has no distance, so it is not
                 // a candidate at all.
                 _ => continue,
             };
-            out.push((key.clone(), vector, bytes));
+            // The vector cell is held separately; blanking it here keeps
+            // a large inline embedding from being cloned twice.
+            if let Some(slot) = values.get_mut(column_index) {
+                *slot = Value::Null;
+            }
+            out.push(Candidate {
+                key,
+                cell,
+                values,
+                bytes,
+            });
         }
         Ok(out)
     }
@@ -1091,6 +1141,85 @@ fn parse_vector_order(order_by: &sqlparser::ast::OrderBy) -> Result<VectorOrder>
         query,
         metric,
     })
+}
+
+/// A row's vector, as found in its leaf entry.
+#[derive(Debug, Clone)]
+enum VectorCell {
+    /// Small enough to live in the row itself.
+    Inline(Vector),
+    /// On an overflow chain, to be read only if needed.
+    Overflowed(u32, u32),
+}
+
+impl VectorCell {
+    fn resolve(&self, db: &mut Db) -> Result<Option<Vector>> {
+        match self {
+            VectorCell::Inline(v) => Ok(Some(v.clone())),
+            VectorCell::Overflowed(first_page, total_len) => {
+                let raw = overflow::read(
+                    db,
+                    OverflowRef {
+                        first_page: *first_page,
+                        total_len: *total_len,
+                    },
+                )?;
+                Ok(match Value::decode(&raw)? {
+                    (Value::Vector(v), _) => Some(v),
+                    _ => None,
+                })
+            }
+        }
+    }
+}
+
+/// A row in the running for a nearest-neighbour result.
+///
+/// Carries the values decoded during the scan, so evaluating a predicate
+/// costs no second decode. Overflowed columns other than the vector are
+/// still unresolved placeholders at this point.
+#[derive(Debug, Clone)]
+struct Candidate {
+    key: Value,
+    cell: VectorCell,
+    values: Vec<Value>,
+    bytes: Vec<u8>,
+}
+
+/// Column indexes a predicate reads.
+///
+/// Returns `None` if the expression references something this cannot
+/// resolve statically, in which case the caller decodes the whole row
+/// rather than guessing at a subset.
+fn predicate_columns(expr: &Expr, table: &TableDef, out: &mut Vec<usize>) -> Option<()> {
+    match expr {
+        Expr::Identifier(ident) => {
+            let i = table.column_index(&ident.value)?;
+            if !out.contains(&i) {
+                out.push(i);
+            }
+            Some(())
+        }
+        Expr::CompoundIdentifier(parts) => {
+            let last = parts.last()?;
+            let i = table.column_index(&last.value)?;
+            if !out.contains(&i) {
+                out.push(i);
+            }
+            Some(())
+        }
+        Expr::BinaryOp { left, op: _, right } => {
+            predicate_columns(left, table, out)?;
+            predicate_columns(right, table, out)
+        }
+        Expr::UnaryOp { op: _, expr } => predicate_columns(expr, table, out),
+        Expr::Nested(inner) => predicate_columns(inner, table, out),
+        Expr::IsNull(inner) | Expr::IsNotNull(inner) => predicate_columns(inner, table, out),
+        // A literal reads nothing.
+        Expr::Value(_) => Some(()),
+        // Anything else might read a column this does not understand.
+        _ => None,
+    }
 }
 
 /// Sort rows nearest-first by distance from the query vector.
